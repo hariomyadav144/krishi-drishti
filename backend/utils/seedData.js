@@ -75,15 +75,18 @@ async function seedDatabase() {
     languagePreference: 'en',
   });
 
-  const adminUser = await User.create({
-    name: 'Fasal Drishti Admin Officer',
-    phone: '9876599999',
-    email: 'admin@fasaldrishti.in',
-    password: defaultPassword,
-    role: 'admin',
-    isOnboarded: true,
-    languagePreference: 'en',
-  });
+  if (process.env.NODE_ENV !== 'production' && !process.env.ADMIN_PHONE) {
+    await User.create({
+      name: 'Fasal Drishti Admin Officer',
+      phone: '9876599999',
+      email: 'admin@fasaldrishti.in',
+      password: defaultPassword,
+      role: 'admin',
+      isDemo: true,
+      isOnboarded: true,
+      languagePreference: 'en',
+    });
+  }
 
   // 2. Farmer Profiles
   await FarmerProfile.create([

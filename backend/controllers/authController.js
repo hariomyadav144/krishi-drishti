@@ -668,7 +668,7 @@ const adminLogin = async (req, res) => {
     const isConflictingDemoAdmin = Boolean(
       user &&
       user.role === 'admin' &&
-      user.isDemo &&
+      (user.isDemo || cleanPhone === '9876599999') &&
       ((envAdminPhone && cleanPhone !== envAdminPhone) || (IS_PRODUCTION && !envAdminPhone))
     );
 
