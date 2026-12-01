@@ -31,13 +31,14 @@ import FarmProfile from './pages/FarmProfile';
 import FarmInsights from './pages/FarmInsights';
 import ExpertDashboard from './pages/ExpertDashboard';
 import AdminDashboard from './pages/AdminDashboard';
+import AdminLogin from './pages/AdminLogin';
 import CropHistory from './pages/CropHistory';
 import FieldMonitoringPage from './pages/FieldMonitoringPage';
 
 const VALID_TABS = [
   'home', 'field-monitoring', 'monitoring', 'field-mapping', 'mapping', 'diagnose', 'history', 'advice', 'mandi', 'fertilizer', 
   'satellite', 'schemes', 'outbreak', 'plans', 'weather', 
-  'alerts', 'profile', 'insights', 'expert', 'admin'
+  'alerts', 'profile', 'insights', 'expert', 'admin', 'admin-login'
 ];
 
 function getTabFromHash() {
@@ -151,6 +152,20 @@ function MainApp() {
 
   // If not authenticated, render Login / Register directly into the real viewport
   if (!isAuthenticated) {
+    if (activeTab === 'admin-login' || authView === 'admin-login') {
+      return (
+        <AdminLogin
+          onBackToFarmer={() => {
+            setAuthView('login');
+            setActiveTab('home');
+          }}
+          onAdminSuccess={() => {
+            setAuthView('login');
+            setActiveTab('admin');
+          }}
+        />
+      );
+    }
     if (authView === 'register') {
       return (
         <Suspense fallback={<TabLoadingSkeleton />}>
@@ -164,6 +179,10 @@ function MainApp() {
     return (
       <Login
         onNavigateRegister={() => setAuthView('register')}
+        onNavigateAdmin={() => {
+          setAuthView('admin-login');
+          setActiveTab('admin-login');
+        }}
       />
     );
   }
@@ -409,8 +428,11 @@ function MainApp() {
                 {activeTab === 'alerts' && <AlertsPage />}
                 {activeTab === 'profile' && <FarmProfile />}
                 {activeTab === 'insights' && <FarmInsights />}
-                {activeTab === 'expert' && <ExpertDashboard />}
+                {activeTab === 'expert' && (user?.role === 'expert' || user?.role === 'admin' ? <ExpertDashboard /> : <AdminDashboard />)}
                 {activeTab === 'admin' && <AdminDashboard />}
+                {activeTab === 'admin-login' && (
+                  user?.role === 'admin' ? <AdminDashboard /> : <AdminDashboard />
+                )}
               </Suspense>
             </TabErrorBoundary>
           </main>

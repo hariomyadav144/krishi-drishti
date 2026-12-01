@@ -3,6 +3,7 @@ const router = express.Router();
 const {
   register,
   login,
+  adminLogin,
   demoLogin,
   getMe,
   forgotPasswordSendOtp,
@@ -12,17 +13,68 @@ const {
   logoutUser
 } = require('../controllers/authController');
 const { protect, optionalProtect } = require('../middleware/auth');
+const { createRateLimiter } = require('../middleware/rateLimiter');
+const { logLoginEvent } = require('../utils/securityLogger');
+const { normalizePhone } = require('../utils/authSecurity');
 
-router.post('/register', register);
-router.post('/login', login);
-router.post('/demo-login', demoLogin);
+const onRateLimited = (eventPrefix) => (req, retryAfterSec) => {
+  const { cleanPhone } = normalizePhone(req.body?.phone || '');
+  logLoginEvent(req, {
+    phone: cleanPhone,
+    role: eventPrefix === 'admin' ? 'admin' : 'unknown',
+    eventType: 'rate_limited',
+    sessionStatus: 'blocked',
+    failureReason: `Rate limit exceeded (${retryAfterSec}s cooldown)`,
+  }).catch(() => {});
+};
+
+const registerLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxRequests: 30,
+  keyPrefix: 'register',
+  includePhone: true,
+  message: 'Too many registration attempts.',
+  onLimit: onRateLimited('register'),
+});
+
+const loginLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxRequests: 10,
+  keyPrefix: 'login',
+  includePhone: true,
+  message: 'Too many login attempts for this mobile number.',
+  onLimit: onRateLimited('login'),
+});
+
+const adminLoginLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxRequests: 8,
+  keyPrefix: 'admin-login',
+  includePhone: true,
+  message: 'Too many administrator login attempts.',
+  onLimit: onRateLimited('admin'),
+});
+
+const otpLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxRequests: 10,
+  keyPrefix: 'otp',
+  includePhone: true,
+  message: 'Too many OTP requests.',
+  onLimit: onRateLimited('otp'),
+});
+
+router.post('/register', registerLimiter, register);
+router.post('/login', loginLimiter, login);
+router.post('/admin/login', adminLoginLimiter, adminLogin);
+router.post('/demo-login', loginLimiter, demoLogin);
 router.post('/refresh', refreshSession);
 router.post('/logout', optionalProtect, logoutUser);
 router.get('/me', protect, getMe);
 
 // Forgot Password with OTP Lifecycle
-router.post('/forgot-password/send-otp', forgotPasswordSendOtp);
-router.post('/forgot-password/verify-otp', forgotPasswordVerifyOtp);
-router.post('/forgot-password/reset-password', forgotPasswordReset);
+router.post('/forgot-password/send-otp', otpLimiter, forgotPasswordSendOtp);
+router.post('/forgot-password/verify-otp', otpLimiter, forgotPasswordVerifyOtp);
+router.post('/forgot-password/reset-password', otpLimiter, forgotPasswordReset);
 
 module.exports = router;

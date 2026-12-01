@@ -4,9 +4,10 @@ const { isDbConnected, getStatelessAlerts } = require('../utils/statelessStore')
 // @desc Get user alerts
 // @route GET /api/alerts
 const getAlerts = async (req, res) => {
+  const userId = (req.user._id || req.user.id).toString();
   try {
     if (!isDbConnected()) {
-      const alerts = getStatelessAlerts();
+      const alerts = getStatelessAlerts(userId);
       return res.json({
         success: true,
         unreadCount: alerts.filter(a => !a.isRead).length,
@@ -25,7 +26,7 @@ const getAlerts = async (req, res) => {
       data: alerts,
     });
   } catch (error) {
-    const alerts = getStatelessAlerts();
+    const alerts = getStatelessAlerts(userId);
     res.json({
       success: true,
       unreadCount: alerts.filter(a => !a.isRead).length,

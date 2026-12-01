@@ -1,5 +1,6 @@
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
+const crypto = require('crypto');
 const User = require('../models/User');
 const FarmerProfile = require('../models/FarmerProfile');
 const Farm = require('../models/Farm');
@@ -7,47 +8,46 @@ const Crop = require('../models/Crop');
 const Alert = require('../models/Alert');
 const persistentStore = require('../utils/persistentStore');
 const otpService = require('../services/otpService');
-const { normalizePhone, normalizeToE164, to10DigitPhone } = persistentStore;
+const {
+  normalizePhone,
+  getPhoneLookupVariants,
+  sanitizeUser,
+} = require('../utils/authSecurity');
+const { logLoginEvent } = require('../utils/securityLogger');
 const {
   isDbConnected,
   getStatelessUserByRole,
-  getStatelessUserByPhone,
-  getStatelessUserByEmail,
-  getStatelessUserById,
-  registerStatelessUser,
-  getStatelessDashboard,
   getStatelessDashboardForUser,
-  getStatelessProfile,
-  getStatelessFarm,
-  getStatelessCrops,
 } = require('../utils/statelessStore');
+
+const { normalizeToE164, to10DigitPhone } = persistentStore;
 
 const JWT_ACCESS_SECRET = process.env.JWT_SECRET || 'krishi_drishti_secret_key_2026_smart_farming';
 const JWT_REFRESH_SECRET = process.env.JWT_REFRESH_SECRET || 'krishi_drishti_refresh_secret_key_2026_persistent';
-const ACCESS_TOKEN_EXPIRY = process.env.ACCESS_TOKEN_EXPIRY || '15m'; // 15m access token with transparent silent rotation
-const REFRESH_TOKEN_EXPIRY_LONG = '365d'; // 365 days persistent session for Remember Me
-const REFRESH_TOKEN_EXPIRY_SHORT = '30d'; // 30 days standard session
+const ACCESS_TOKEN_EXPIRY = process.env.ACCESS_TOKEN_EXPIRY || '15m';
+const REFRESH_TOKEN_EXPIRY_LONG = '365d';
+const REFRESH_TOKEN_EXPIRY_SHORT = '30d';
+const IS_PRODUCTION = process.env.NODE_ENV === 'production';
 
 const generateAccessToken = (userId) => {
   return jwt.sign(
     {
       id: String(userId),
       type: 'access',
-      jti: (typeof crypto !== 'undefined' && crypto.randomUUID) ? crypto.randomUUID() : (Date.now().toString(36) + Math.random().toString(36).substring(2))
+      jti: crypto.randomUUID ? crypto.randomUUID() : `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`,
     },
     JWT_ACCESS_SECRET,
     { expiresIn: ACCESS_TOKEN_EXPIRY }
   );
 };
 
-// Maintained for backward compatibility
 const generateToken = generateAccessToken;
 
 const generateRefreshToken = (userId, rememberMe = true) => {
   const expiry = rememberMe ? REFRESH_TOKEN_EXPIRY_LONG : REFRESH_TOKEN_EXPIRY_SHORT;
   const expiryDays = rememberMe ? 365 : 30;
   const expiresAt = new Date(Date.now() + expiryDays * 24 * 60 * 60 * 1000);
-  const tokenId = `rt_${Date.now()}_${Math.random().toString(36).substr(2, 8)}`;
+  const tokenId = `rt_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 
   const tokenString = jwt.sign(
     { id: String(userId), type: 'refresh', tokenId, rememberMe: Boolean(rememberMe) },
@@ -58,304 +58,387 @@ const generateRefreshToken = (userId, rememberMe = true) => {
   return { token: tokenString, expiresAt, rememberMe };
 };
 
-// @desc Register a new user (Farmer by default)
+/**
+ * Find a user by phone across MongoDB (if connected) and persistentStore.
+ * Returns { user, source } using all normalized phone variants.
+ */
+async function findUserByPhoneAcrossStores(rawPhone) {
+  const parsed = normalizePhone(rawPhone);
+  if (!parsed.isValid) return { user: null, parsed };
+
+  const variants = getPhoneLookupVariants(rawPhone);
+  let user = null;
+
+  if (isDbConnected()) {
+    try {
+      user = await User.findOne({
+        $or: [
+          { cleanPhone: parsed.cleanPhone },
+          { phone: { $in: variants } },
+          { e164Phone: parsed.e164Phone },
+        ],
+      });
+    } catch (mongoErr) {
+      console.warn('[Auth] MongoDB lookup warning:', mongoErr.message);
+    }
+  }
+
+  if (!user) {
+    user = persistentStore.getUserByPhone(parsed.cleanPhone);
+  }
+
+  return { user, parsed };
+}
+
+/**
+ * Verify password strictly using bcrypt (with migration support only for non-admin demo placeholder if hash missing).
+ */
+async function verifyUserPassword(user, candidatePassword) {
+  if (!user || !candidatePassword) return false;
+  if (user.password && typeof user.password === 'string' && user.password.startsWith('$2')) {
+    return bcrypt.compare(candidatePassword, user.password);
+  }
+  return false;
+}
+
+/**
+ * Issue access + refresh tokens, save refresh session cleanly, and load farmer domain data.
+ */
+async function buildAuthenticatedPayload(user, { rememberMe = true, oldRefreshToken = null } = {}) {
+  const userId = (user._id || user.id).toString();
+  const accessToken = generateAccessToken(userId);
+  const refreshRecord = generateRefreshToken(userId, rememberMe);
+
+  if (oldRefreshToken) {
+    persistentStore.revokeRefreshToken(oldRefreshToken);
+  }
+  persistentStore.updateUserLastLogin(userId);
+  persistentStore.saveRefreshToken(userId, refreshRecord.token, refreshRecord.expiresAt, rememberMe);
+
+  if (isDbConnected()) {
+    try {
+      if (oldRefreshToken) {
+        await User.findByIdAndUpdate(userId, { $pull: { refreshTokens: { token: oldRefreshToken } } });
+      }
+      await User.findByIdAndUpdate(userId, {
+        lastLoginAt: new Date(),
+        $push: {
+          refreshTokens: {
+            token: refreshRecord.token,
+            expiresAt: refreshRecord.expiresAt,
+            rememberMe,
+            createdAt: new Date(),
+          },
+        },
+      });
+    } catch (_) {}
+  }
+
+  let profile = null;
+  let farm = null;
+  let currentCrop = null;
+
+  if (isDbConnected()) {
+    try {
+      profile = await FarmerProfile.findOne({ userId });
+      farm = await Farm.findOne({ farmerId: userId });
+      currentCrop = await Crop.findOne({ farmerId: userId, isCurrent: true });
+    } catch (_) {}
+  }
+
+  const storeData = persistentStore.getDashboardForUser(userId);
+  if (storeData) {
+    if (!profile) profile = storeData.profile;
+    if (!farm) farm = storeData.farm;
+    if (!currentCrop) currentCrop = storeData.currentCrop;
+  }
+
+  const fields = persistentStore.getFields(userId);
+  const hasRealFarm = (fields && fields.length > 0) || (farm && (Number(farm.farmSize) > 0 || farm.points?.length > 0) && farm.farmName);
+  const effectiveFarm = (fields && fields.length > 0) ? fields[0] : (hasRealFarm ? farm : null);
+  const effectiveCrop = effectiveFarm ? currentCrop : null;
+
+  return {
+    accessToken,
+    token: accessToken,
+    refreshToken: refreshRecord.token,
+    user: sanitizeUser(user),
+    profile: profile || null,
+    farm: effectiveFarm || null,
+    currentCrop: effectiveCrop || null,
+    fields: fields || [],
+  };
+}
+
+// @desc Register a new farmer account (role forced to 'farmer' server-side)
 // @route POST /api/auth/register
 const register = async (req, res) => {
   try {
-    const { name, phone, email, password, role = 'farmer', state, district, village, farmSize, mainCrop, soilType, irrigationMethod } = req.body;
+    const {
+      name,
+      phone,
+      email,
+      password,
+      state,
+      district,
+      village,
+      farmSize,
+      mainCrop,
+      soilType,
+      irrigationMethod,
+      languagePreference,
+    } = req.body || {};
 
-    if (!name || !phone || !password) {
-      return res.status(400).json({ success: false, code: 'MISSING_FIELDS', message: 'Please provide name, phone number, and password.' });
-    }
-
-    const cleanPhone = String(phone).replace(/\D/g, '').slice(-10);
-    const e164Phone = `+91${cleanPhone}`;
-    if (!cleanPhone || cleanPhone.length !== 10) {
-      return res.status(400).json({ success: false, code: 'INVALID_PHONE', message: 'Please enter a valid 10-digit mobile number.' });
-    }
-
-    if (password.length < 6) {
-      return res.status(400).json({ success: false, code: 'WEAK_PASSWORD', message: 'Password must be at least 6 characters long.' });
-    }
-
-    // 1. Strict duplicate check in persistent store using sanitized 10-digit phone
-    const existingInStore = persistentStore.getUserByPhone(cleanPhone);
-    if (existingInStore) {
+    if (!name || !String(name).trim() || !phone || !password) {
       return res.status(400).json({
+        success: false,
+        code: 'MISSING_FIELDS',
+        message: 'Please provide name, mobile number, and password.',
+      });
+    }
+
+    const parsedPhone = normalizePhone(phone);
+    if (!parsedPhone.isValid) {
+      return res.status(400).json({
+        success: false,
+        code: 'INVALID_PHONE',
+        message: parsedPhone.error || 'Please enter a valid 10-digit mobile number.',
+      });
+    }
+    const { cleanPhone, e164Phone } = parsedPhone;
+
+    if (String(password).length < 6) {
+      return res.status(400).json({
+        success: false,
+        code: 'WEAK_PASSWORD',
+        message: 'Password must be at least 6 characters long.',
+      });
+    }
+
+    // Security: public registration MUST ALWAYS create a farmer account (never admin/expert)
+    const assignedRole = 'farmer';
+    const normalizedEmail = email ? String(email).trim().toLowerCase() : '';
+
+    // 1. Check duplicates across persistentStore AND MongoDB before creating
+    if (persistentStore.getUserByPhone(cleanPhone)) {
+      return res.status(409).json({
         success: false,
         code: 'PHONE_EXISTS',
         message: 'This mobile number is already registered. Please login instead.',
       });
     }
-
-    if (email && email.trim()) {
-      const existingEmailInStore = persistentStore.getUserByEmail(email.trim());
-      if (existingEmailInStore) {
-        return res.status(400).json({
-          success: false,
-          code: 'EMAIL_EXISTS',
-          message: 'This email is already registered.',
-        });
-      }
-    }
-
-    const salt = await bcrypt.genSalt(10);
-    const hashedPassword = await bcrypt.hash(password, salt);
-    const effectiveCrop = mainCrop || req.body.crop || '';
-
-    let user = null;
-
-    // 2. If MongoDB is connected, save to MongoDB
-    if (isDbConnected()) {
-      try {
-        const userExists = await User.findOne({
-          $or: [{ phone: e164Phone }, { phone: cleanPhone }]
-        });
-        if (userExists) {
-          return res.status(400).json({
-            success: false,
-            code: 'PHONE_EXISTS',
-            message: 'This mobile number is already registered. Please login instead.',
-          });
-        }
-
-        if (email && email.trim()) {
-          const emailExists = await User.findOne({ email: email.trim().toLowerCase() });
-          if (emailExists) {
-            return res.status(400).json({ success: false, code: 'EMAIL_EXISTS', message: 'This email is already registered.' });
-          }
-        }
-
-        user = await User.create({
-          name: name.trim(),
-          phone: e164Phone,
-          email: email ? email.trim() : '',
-          password: hashedPassword,
-          role: role || 'farmer',
-          isOnboarded: !!(state && effectiveCrop),
-        });
-
-
-        if (user.role === 'farmer') {
-          const locationString = (village && district) 
-            ? `${village}, ${district}, ${state || ''}`.replace(/, $/, '') 
-            : (state || '');
-
-          await FarmerProfile.create({
-            userId: user._id,
-            state: state || '',
-            district: district || '',
-            village: village || '',
-            location: locationString,
-          });
-
-          let farm = null;
-          if (farmSize && Number(farmSize) > 0 && effectiveCrop) {
-            farm = await Farm.create({
-              farmerId: user._id,
-              farmName: req.body.farmName ? req.body.farmName.trim() : `${name.trim()}'s Farm`,
-              farmSize: Number(farmSize) || 0,
-              landUnit: 'Acres',
-              soilType: soilType || '',
-              irrigationMethod: irrigationMethod || '',
-            });
-
-            await Crop.create({
-              farmId: farm._id,
-              farmerId: user._id,
-              cropName: effectiveCrop,
-              variety: 'High Yield Standard',
-              cropStage: 'Vegetative Stage',
-              healthStatus: 'Good',
-              areaAllocated: Number(farmSize) || 0,
-              isCurrent: true,
-            });
-          }
-
-          await Alert.create({
-            userId: user._id,
-            title: 'Welcome to Fasal Drishti! 🌱',
-            titleHi: 'फ़सल दृष्टि में आपका स्वागत है! 🌱',
-            message: 'Your smart farming companion is active. Scan your crop or ask AI advice anytime.',
-            messageHi: 'आपका स्मार्ट कृषि साथी सक्रिय है। अपनी फसल की जांच करें या AI सलाह लें।',
-            priority: 'low',
-            category: 'system',
-          });
-        }
-      } catch (mongoErr) {
-        console.warn('[Register] MongoDB creation error, proceeding with persistent disk store:', mongoErr.message);
-      }
-    }
-
-    // 3. Always mirror to persistent disk store for guaranteed zero-loss across server restarts
-    try {
-      const storeUser = persistentStore.registerUser({
-        _id: user?._id?.toString() || user?.id,
-        id: user?._id?.toString() || user?.id,
-        name: name.trim(),
-        phone: e164Phone,
-        email: email ? email.trim() : '',
-        password: hashedPassword,
-        role: role || 'farmer',
-        state: state || '',
-        district: district || '',
-        village: village || '',
-        farmSize: farmSize ? Number(farmSize) : 0,
-        mainCrop: effectiveCrop,
-        soilType: soilType || '',
-        irrigationMethod: irrigationMethod || '',
+    if (normalizedEmail && persistentStore.getUserByEmail(normalizedEmail)) {
+      return res.status(409).json({
+        success: false,
+        code: 'EMAIL_EXISTS',
+        message: 'This email is already registered.',
       });
+    }
 
-      if (!user) {
-        user = storeUser;
-      }
-    } catch (storeErr) {
-
-      if (storeErr.code === 'PHONE_EXISTS') {
-        return res.status(400).json({
+    const variants = getPhoneLookupVariants(cleanPhone);
+    if (isDbConnected()) {
+      const existingMongo = await User.findOne({
+        $or: [
+          { cleanPhone },
+          { phone: { $in: variants } },
+          { e164Phone },
+        ],
+      });
+      if (existingMongo) {
+        return res.status(409).json({
           success: false,
           code: 'PHONE_EXISTS',
           message: 'This mobile number is already registered. Please login instead.',
         });
       }
-      if (storeErr.code === 'EMAIL_EXISTS') {
-        return res.status(400).json({
-          success: false,
-          code: 'EMAIL_EXISTS',
-          message: 'This email is already registered.',
-        });
+      if (normalizedEmail) {
+        const emailExists = await User.findOne({ email: normalizedEmail });
+        if (emailExists) {
+          return res.status(409).json({
+            success: false,
+            code: 'EMAIL_EXISTS',
+            message: 'This email is already registered.',
+          });
+        }
       }
-      throw storeErr;
     }
 
+    const salt = await bcrypt.genSalt(10);
+    const hashedPassword = await bcrypt.hash(String(password), salt);
+    const effectiveCrop = mainCrop || req.body?.crop || '';
 
-    const userId = user._id || user.id;
-    const rememberMe = req.body?.rememberMe !== false; // Default true for seamless experience
-    const accessToken = generateAccessToken(userId);
-    const refreshRecord = generateRefreshToken(userId, rememberMe);
+    let mongoUser = null;
 
-    // Save refresh session permanently
-    persistentStore.saveRefreshToken(userId, refreshRecord.token, refreshRecord.expiresAt, rememberMe);
+    // 2. Persist in MongoDB when connected (strict error handling, never silently swallow duplicate/write failures)
     if (isDbConnected()) {
       try {
-        await User.findByIdAndUpdate(userId, {
-          $push: {
-            refreshTokens: {
-              token: refreshRecord.token,
-              expiresAt: refreshRecord.expiresAt,
-              rememberMe,
-              createdAt: new Date()
-            }
-          }
+        mongoUser = await User.create({
+          name: String(name).trim(),
+          phone: cleanPhone,
+          cleanPhone,
+          e164Phone,
+          email: normalizedEmail,
+          password: hashedPassword,
+          role: assignedRole,
+          languagePreference: languagePreference === 'en' ? 'en' : 'hi',
+          isOnboarded: !!(state && effectiveCrop),
+          accountStatus: 'active',
+          isDemo: false,
         });
-      } catch (_) {}
+
+        const locationString = (village && district)
+          ? `${village}, ${district}, ${state || ''}`.replace(/, $/, '')
+          : (state || '');
+
+        await FarmerProfile.create({
+          userId: mongoUser._id,
+          state: state || '',
+          district: district || '',
+          village: village || '',
+          location: locationString,
+        });
+
+        if (farmSize && Number(farmSize) > 0 && effectiveCrop) {
+          const farm = await Farm.create({
+            farmerId: mongoUser._id,
+            farmName: req.body?.farmName ? String(req.body.farmName).trim() : `${String(name).trim()}'s Farm`,
+            farmSize: Number(farmSize) || 0,
+            landUnit: 'Acres',
+            soilType: soilType || '',
+            irrigationMethod: irrigationMethod || '',
+          });
+
+          await Crop.create({
+            farmId: farm._id,
+            farmerId: mongoUser._id,
+            cropName: effectiveCrop,
+            variety: 'High Yield Standard',
+            cropStage: 'Vegetative Stage',
+            healthStatus: 'Good',
+            areaAllocated: Number(farmSize) || 0,
+            isCurrent: true,
+          });
+        }
+
+        await Alert.create({
+          userId: mongoUser._id,
+          title: 'Welcome to Fasal Drishti! 🌱',
+          titleHi: 'फ़सल दृष्टि में आपका स्वागत है! 🌱',
+          message: 'Your smart farming companion is active. Scan your crop or ask AI advice anytime.',
+          messageHi: 'आपका स्मार्ट कृषि साथी सक्रिय है। अपनी फसल की जांच करें या AI सलाह लें।',
+          priority: 'low',
+          category: 'system',
+        });
+      } catch (mongoErr) {
+        if (mongoErr.code === 11000) {
+          return res.status(409).json({
+            success: false,
+            code: 'PHONE_EXISTS',
+            message: 'This mobile number is already registered. Please login instead.',
+          });
+        }
+        throw mongoErr;
+      }
     }
 
-    const regProfile = persistentStore.getProfile(userId);
-    const regFields = persistentStore.getFields(userId);
-    const rawFarm = persistentStore.getFarm(userId);
-    const hasRealFarm = (regFields && regFields.length > 0) || (rawFarm && Number(rawFarm.farmSize) > 0 && rawFarm.farmName);
-    const regFarm = (regFields && regFields.length > 0) ? regFields[0] : (hasRealFarm ? rawFarm : null);
-    const regCrops = persistentStore.getCrops(userId);
-    const regCurrentCrop = regFarm ? (regCrops.find(c => c.isCurrent) || regCrops[0] || null) : null;
+    // 3. Persist in persistent disk store using the exact same user ID if Mongo created one
+    const storeUser = persistentStore.registerUser({
+      _id: mongoUser?._id?.toString(),
+      id: mongoUser?._id?.toString(),
+      name: String(name).trim(),
+      phone: cleanPhone,
+      email: normalizedEmail,
+      password: hashedPassword,
+      role: assignedRole,
+      languagePreference: languagePreference === 'en' ? 'en' : 'hi',
+      state: state || '',
+      district: district || '',
+      village: village || '',
+      farmSize: farmSize ? Number(farmSize) : 0,
+      mainCrop: effectiveCrop,
+      soilType: soilType || '',
+      irrigationMethod: irrigationMethod || '',
+    });
+
+    const user = mongoUser || storeUser;
+
+    // 4. Verify account exists in active database before returning success
+    const { user: verifiedUser } = await findUserByPhoneAcrossStores(cleanPhone);
+    if (!verifiedUser) {
+      return res.status(500).json({
+        success: false,
+        code: 'PERSISTENCE_VERIFICATION_FAILED',
+        message: 'Account could not be verified in database after registration.',
+      });
+    }
+
+    const rememberMe = req.body?.rememberMe !== false;
+    const authPayload = await buildAuthenticatedPayload(user, { rememberMe });
+
+    await logLoginEvent(req, {
+      userId: authPayload.user.id,
+      userName: authPayload.user.name,
+      phone: cleanPhone,
+      role: assignedRole,
+      eventType: 'register',
+      sessionStatus: 'active',
+    });
 
     return res.status(201).json({
       success: true,
-      accessToken,
-      token: accessToken, // backward compatibility
-      refreshToken: refreshRecord.token,
-      user: {
-        id: userId,
-        _id: userId,
-        name: user.name,
-        phone: user.phone,
-        email: user.email,
-        role: user.role,
-        isOnboarded: user.isOnboarded,
-        languagePreference: user.languagePreference || 'hi',
-      },
-      profile: regProfile || null,
-      farm: regFarm || null,
-      currentCrop: regCurrentCrop || null,
-      fields: regFields || [],
+      message: 'Account registered and verified successfully.',
+      ...authPayload,
     });
   } catch (error) {
+    if (error.code === 'PHONE_EXISTS' || error.code === 'EMAIL_EXISTS') {
+      return res.status(409).json({
+        success: false,
+        code: error.code,
+        message: error.message,
+      });
+    }
     console.error('Register error:', error.stack || error.message);
-    const clientMessage = error.message || 'Registration failed. Please try again.';
-
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       code: 'SERVER_ERROR',
-      message: clientMessage,
+      message: error.message || 'Registration failed due to a database error. Please try again.',
     });
   }
 };
 
-// @desc Login user
+// @desc Login user (verified strictly against persistent database + bcrypt)
 // @route POST /api/auth/login
 const login = async (req, res) => {
   try {
-    const { phone, password } = req.body;
+    const { phone, password } = req.body || {};
 
     if (!phone || !password) {
-      return res.status(400).json({ success: false, code: 'MISSING_CREDENTIALS', message: 'Please provide phone number and password.' });
+      return res.status(400).json({
+        success: false,
+        code: 'MISSING_CREDENTIALS',
+        message: 'Please provide mobile number and password.',
+      });
     }
 
-    const cleanPhone = String(phone).replace(/\D/g, '').slice(-10);
-    const e164Phone = `+91${cleanPhone}`;
-    if (!cleanPhone || cleanPhone.length !== 10) {
-      return res.status(400).json({ success: false, code: 'INVALID_PHONE', message: 'Please enter a valid 10-digit mobile number.' });
+    const parsedPhone = normalizePhone(phone);
+    if (!parsedPhone.isValid) {
+      return res.status(400).json({
+        success: false,
+        code: 'INVALID_PHONE',
+        message: parsedPhone.error || 'Please enter a valid 10-digit mobile number.',
+      });
     }
 
-    let user = null;
-
-    // 1. Try finding in MongoDB if connected using both formats
-    if (isDbConnected()) {
-      try {
-        user = await User.findOne({
-          $or: [
-            { phone: cleanPhone },
-            { phone: e164Phone },
-            { phone: new RegExp(`${cleanPhone}$`) }
-          ]
-        });
-      } catch (mongoErr) {
-        console.warn('[Login] MongoDB query warning, continuing with persistent store:', mongoErr.message);
-      }
-    }
-
-    // 2. Fall back to persistent disk store
-    if (!user) {
-      user = persistentStore.getUserByPhone(cleanPhone);
-    }
-
-    // 3. If running locally and user was previously registered on cloud production backend,
-    // cross-authenticate with cloud and mirror locally so user can always log in!
-    if (!user) {
-      try {
-        const cloudUrl = 'https://krishi-drishti-pykj.onrender.com/api/auth/login';
-        const axios = require('axios');
-        const cloudRes = await axios.post(cloudUrl, { phone: e164Phone, password }, { timeout: 6000 });
-        if (cloudRes.data?.success && cloudRes.data?.user) {
-          const cloudUser = cloudRes.data.user;
-          const salt = await bcrypt.genSalt(10);
-          const hashed = await bcrypt.hash(password, salt);
-          user = persistentStore.registerUser({
-            _id: cloudUser.id || cloudUser._id,
-            id: cloudUser.id || cloudUser._id,
-            name: cloudUser.name,
-            phone: e164Phone,
-            email: cloudUser.email || '',
-            password: hashed,
-            role: cloudUser.role || 'farmer',
-            isOnboarded: cloudUser.isOnboarded,
-            languagePreference: cloudUser.languagePreference || 'hi',
-          });
-        }
-      } catch (_) {}
-    }
+    const { cleanPhone } = parsedPhone;
+    const { user } = await findUserByPhoneAcrossStores(cleanPhone);
 
     if (!user) {
+      await logLoginEvent(req, {
+        phone: cleanPhone,
+        eventType: 'login_failed',
+        sessionStatus: 'failed',
+        failureReason: 'Account not found',
+      });
       return res.status(404).json({
         success: false,
         code: 'ACCOUNT_NOT_FOUND',
@@ -363,19 +446,34 @@ const login = async (req, res) => {
       });
     }
 
-    // 4. Verify password
-    let isMatch = false;
-    if (user.password) {
-      try {
-        isMatch = await bcrypt.compare(password, user.password);
-      } catch (_) {
-        isMatch = user.password === password;
-      }
-    } else if (password === 'password123' && user.isDemo !== false) {
-      isMatch = true;
+    if (user.accountStatus === 'suspended' || user.accountStatus === 'inactive') {
+      await logLoginEvent(req, {
+        userId: user._id || user.id,
+        userName: user.name,
+        phone: cleanPhone,
+        role: user.role,
+        eventType: 'login_failed',
+        sessionStatus: 'blocked',
+        failureReason: `Account status is ${user.accountStatus}`,
+      });
+      return res.status(403).json({
+        success: false,
+        code: 'ACCOUNT_SUSPENDED',
+        message: 'Your account has been suspended. Please contact administrator.',
+      });
     }
 
+    const isMatch = await verifyUserPassword(user, String(password));
     if (!isMatch) {
+      await logLoginEvent(req, {
+        userId: user._id || user.id,
+        userName: user.name,
+        phone: cleanPhone,
+        role: user.role,
+        eventType: 'login_failed',
+        sessionStatus: 'failed',
+        failureReason: 'Invalid password',
+      });
       return res.status(401).json({
         success: false,
         code: 'WRONG_PASSWORD',
@@ -383,218 +481,253 @@ const login = async (req, res) => {
       });
     }
 
-    const userId = user._id || user.id;
-    persistentStore.updateUserLastLogin(userId);
-    const rememberMe = req.body?.rememberMe !== false; // Default true
-    const accessToken = generateAccessToken(userId);
-    const refreshRecord = generateRefreshToken(userId, rememberMe);
+    const rememberMe = req.body?.rememberMe !== false;
+    const authPayload = await buildAuthenticatedPayload(user, { rememberMe });
 
-    persistentStore.saveRefreshToken(userId, refreshRecord.token, refreshRecord.expiresAt, rememberMe);
-    if (isDbConnected()) {
-      try {
-        await User.findByIdAndUpdate(userId, {
-          lastLoginAt: new Date(),
-          $push: {
-            refreshTokens: {
-              token: refreshRecord.token,
-              expiresAt: refreshRecord.expiresAt,
-              rememberMe,
-              createdAt: new Date()
-            }
-          }
-        });
-      } catch (_) {}
-    }
-
-    let profile = null;
-    let farm = null;
-    let currentCrop = null;
-
-    if (isDbConnected()) {
-      try {
-        profile = await FarmerProfile.findOne({ userId });
-        farm = await Farm.findOne({ farmerId: userId });
-        currentCrop = await Crop.findOne({ farmerId: userId, isCurrent: true });
-      } catch (_) {}
-    }
-
-    const storeData = persistentStore.getDashboardForUser(userId);
-    if (storeData) {
-      if (!profile) profile = storeData.profile;
-      if (!farm) farm = storeData.farm;
-      if (!currentCrop) currentCrop = storeData.currentCrop;
-    }
-    const fields = persistentStore.getFields(userId);
-    const hasRealFarm = (fields && fields.length > 0) || (farm && (Number(farm.farmSize) > 0 || farm.points?.length > 0) && farm.farmName);
-    const effectiveFarm = (fields && fields.length > 0) ? fields[0] : (hasRealFarm ? farm : null);
-    const effectiveCrop = effectiveFarm ? currentCrop : null;
+    await logLoginEvent(req, {
+      userId: authPayload.user.id,
+      userName: authPayload.user.name,
+      phone: cleanPhone,
+      role: authPayload.user.role,
+      eventType: 'login_success',
+      sessionStatus: 'active',
+    });
 
     return res.status(200).json({
       success: true,
       message: 'सफलतापूर्वक लॉगिन हो गया।',
-      accessToken,
-      token: accessToken, // backward compatibility
-      refreshToken: refreshRecord.token,
-      user: {
-        id: userId,
-        _id: userId,
-        name: user.name,
-        phone: user.phone,
-        email: user.email,
-        role: user.role,
-        isOnboarded: user.isOnboarded,
-        languagePreference: user.languagePreference || 'hi',
-      },
-      profile: profile || null,
-      farm: effectiveFarm || null,
-      currentCrop: effectiveCrop || null,
-      fields: fields || [],
+      ...authPayload,
     });
   } catch (error) {
     console.error('Login error:', error);
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       code: 'SERVER_ERROR',
-      message: 'सर्वर त्रुटि: ' + error.message,
+      message: 'Server error while signing in. Please try again.',
     });
   }
 };
 
-// @desc 1-Click Demo Login for quick persona testing
-// @route POST /api/auth/demo-login
-const demoLogin = async (req, res) => {
+// @desc Dedicated Admin Login endpoint (server-side role verification + audit logging)
+// @route POST /api/auth/admin/login
+const adminLogin = async (req, res) => {
   try {
-    const { role = 'farmer' } = req.body || {};
-
-    if (!isDbConnected()) {
-      const user = getStatelessUserByRole(role);
-      const token = generateToken(user._id);
-      return res.json({
-        success: true,
-        token,
-        user: {
-          id: user._id,
-          name: user.name,
-          phone: user.phone,
-          email: user.email,
-          role: user.role,
-          isOnboarded: user.isOnboarded,
-          languagePreference: user.languagePreference,
-        },
+    const { phone, password } = req.body || {};
+    if (!phone || !password) {
+      return res.status(400).json({
+        success: false,
+        code: 'MISSING_CREDENTIALS',
+        message: 'Administrator mobile number and password are required.',
       });
     }
 
-    let targetPhone = '9876543210'; // Default demo farmer
-    if (role === 'expert') {
-      targetPhone = '9876500001';
-    } else if (role === 'admin') {
-      targetPhone = '9876599999';
+    const parsedPhone = normalizePhone(phone);
+    if (!parsedPhone.isValid) {
+      return res.status(400).json({
+        success: false,
+        code: 'INVALID_PHONE',
+        message: parsedPhone.error || 'Please enter a valid 10-digit administrator mobile number.',
+      });
     }
+    const { cleanPhone, e164Phone } = parsedPhone;
 
-    let user = await User.findOne({ phone: targetPhone });
-
-    // If user not yet seeded, seed user on demand
-    if (!user) {
-      const salt = await bcrypt.genSalt(10);
-      const hashedPassword = await bcrypt.hash('password123', salt);
-
-      if (role === 'farmer') {
-        user = await User.create({
-          name: 'Rameshwar Patil (रामेश्वर पाटिल)',
-          phone: '9876543210',
-          email: 'rameshwar.farmer@krishidrishti.in',
-          password: hashedPassword,
-          role: 'farmer',
-          isOnboarded: true,
-          languagePreference: 'en',
-        });
-
-        await FarmerProfile.create({
-          userId: user._id,
-          state: 'Uttar Pradesh',
-          district: 'Gorakhpur',
-          village: 'Sahajanwa',
-          pincode: '273209',
-        });
-
-        const farm = await Farm.create({
-          farmerId: user._id,
-          farmName: 'Shri Ganesha Krishi Farm',
-          farmSize: 5.0,
-          landUnit: 'Acres',
-          soilType: 'Black Soil / Regur',
-          irrigationMethod: 'Drip Irrigation',
-        });
-
-        await Crop.create({
-          farmId: farm._id,
-          farmerId: user._id,
-          cropName: 'Tomato',
-          variety: 'Abhinav Hybrid',
-          cropStage: 'Flowering Stage',
-          healthStatus: 'Good',
-          healthScore: 91,
-          areaAllocated: 3.0,
-          isCurrent: true,
-        });
-
-        await Crop.create({
-          farmId: farm._id,
-          farmerId: user._id,
-          cropName: 'Onion',
-          variety: 'Fursungi Red',
-          cropStage: 'Vegetative Stage',
-          healthStatus: 'Excellent',
-          healthScore: 95,
-          areaAllocated: 2.0,
-          isCurrent: false,
-        });
-      } else if (role === 'expert') {
-        user = await User.create({
-          name: 'Dr. Ananya Sharma (KVK Scientist)',
-          phone: '9876500001',
-          email: 'dr.ananya@kvk-agri.gov.in',
-          password: hashedPassword,
-          role: 'expert',
-          isOnboarded: true,
-          languagePreference: 'en',
-        });
-      } else if (role === 'admin') {
-        user = await User.create({
-          name: 'Fasal Drishti Admin Officer',
-          phone: '9876599999',
-          email: 'admin@fasaldrishti.in',
+    // Optional env-configured production admin bootstrap
+    const envAdminPhone = process.env.ADMIN_PHONE ? normalizePhone(process.env.ADMIN_PHONE).cleanPhone : null;
+    const envAdminPassword = process.env.ADMIN_PASSWORD || '';
+    if (envAdminPhone && envAdminPassword && cleanPhone === envAdminPhone) {
+      const existingEnvAdmin = (await findUserByPhoneAcrossStores(cleanPhone)).user;
+      if (!existingEnvAdmin) {
+        const hashedPassword = await bcrypt.hash(envAdminPassword, 10);
+        let mongoAdmin = null;
+        if (isDbConnected()) {
+          mongoAdmin = await User.create({
+            name: process.env.ADMIN_NAME || 'Fasal Drishti Administrator',
+            phone: cleanPhone,
+            cleanPhone,
+            e164Phone,
+            email: process.env.ADMIN_EMAIL || 'admin@fasaldrishti.in',
+            password: hashedPassword,
+            role: 'admin',
+            isOnboarded: true,
+            accountStatus: 'active',
+            isDemo: false,
+          });
+        }
+        persistentStore.registerUser({
+          _id: mongoAdmin?._id?.toString(),
+          id: mongoAdmin?._id?.toString(),
+          name: process.env.ADMIN_NAME || 'Fasal Drishti Administrator',
+          phone: cleanPhone,
+          email: process.env.ADMIN_EMAIL || 'admin@fasaldrishti.in',
           password: hashedPassword,
           role: 'admin',
-          isOnboarded: true,
-          languagePreference: 'en',
+          allowAdminRole: true,
+          isDemo: false,
         });
       }
     }
 
-    const token = generateToken(user._id);
+    const { user } = await findUserByPhoneAcrossStores(cleanPhone);
 
-    res.json({
+    if (!user || user.role !== 'admin') {
+      await logLoginEvent(req, {
+        userId: user ? (user._id || user.id) : null,
+        userName: user ? user.name : '',
+        phone: cleanPhone,
+        role: user ? user.role : 'unknown',
+        eventType: 'admin_login_failed',
+        sessionStatus: 'blocked',
+        failureReason: user ? 'Non-admin role attempted admin login' : 'Admin account not found',
+      });
+      return res.status(403).json({
+        success: false,
+        code: 'ADMIN_ACCESS_DENIED',
+        message: 'Invalid administrator credentials or insufficient privileges.',
+      });
+    }
+
+    if (user.accountStatus === 'suspended' || user.accountStatus === 'inactive') {
+      await logLoginEvent(req, {
+        userId: user._id || user.id,
+        userName: user.name,
+        phone: cleanPhone,
+        role: 'admin',
+        eventType: 'admin_login_failed',
+        sessionStatus: 'blocked',
+        failureReason: `Admin account status is ${user.accountStatus}`,
+      });
+      return res.status(403).json({
+        success: false,
+        code: 'ACCOUNT_SUSPENDED',
+        message: 'Administrator account is disabled.',
+      });
+    }
+
+    const isMatch = await verifyUserPassword(user, String(password));
+    if (!isMatch) {
+      await logLoginEvent(req, {
+        userId: user._id || user.id,
+        userName: user.name,
+        phone: cleanPhone,
+        role: 'admin',
+        eventType: 'admin_login_failed',
+        sessionStatus: 'failed',
+        failureReason: 'Invalid admin password',
+      });
+      return res.status(401).json({
+        success: false,
+        code: 'INVALID_CREDENTIALS',
+        message: 'Invalid administrator credentials.',
+      });
+    }
+
+    const authPayload = await buildAuthenticatedPayload(user, { rememberMe: false });
+    await logLoginEvent(req, {
+      userId: authPayload.user.id,
+      userName: authPayload.user.name,
+      phone: cleanPhone,
+      role: 'admin',
+      eventType: 'admin_login_success',
+      sessionStatus: 'active',
+    });
+
+    return res.status(200).json({
       success: true,
-      token,
-      user: {
-        id: user._id,
-        name: user.name,
-        phone: user.phone,
-        email: user.email,
-        role: user.role,
-        isOnboarded: user.isOnboarded,
-        languagePreference: user.languagePreference,
-      },
+      message: 'Administrator authenticated successfully.',
+      ...authPayload,
+    });
+  } catch (error) {
+    console.error('Admin login error:', error);
+    return res.status(500).json({
+      success: false,
+      code: 'SERVER_ERROR',
+      message: 'Server error during admin authentication.',
+    });
+  }
+};
+
+// @desc 1-Click Demo Login for farmer/expert testing only (admin demo disabled)
+// @route POST /api/auth/demo-login
+const demoLogin = async (req, res) => {
+  try {
+    const requestedRole = String(req.body?.role || 'farmer').toLowerCase();
+
+    if (requestedRole === 'admin') {
+      return res.status(403).json({
+        success: false,
+        code: 'ADMIN_DEMO_DISABLED',
+        message: 'Administrator demo login is disabled for security. Use the Admin Login portal with authorized credentials.',
+      });
+    }
+
+    if (IS_PRODUCTION && process.env.ALLOW_DEMO_LOGIN === 'false') {
+      return res.status(403).json({
+        success: false,
+        code: 'DEMO_DISABLED',
+        message: 'Demo login is disabled in production.',
+      });
+    }
+
+    const role = requestedRole === 'expert' ? 'expert' : 'farmer';
+    const targetPhone = role === 'expert' ? '9876500001' : '9876543210';
+
+    let user = null;
+    if (isDbConnected()) {
+      user = await User.findOne({ $or: [{ cleanPhone: targetPhone }, { phone: targetPhone }] });
+      if (!user) {
+        const hashedPassword = await bcrypt.hash('password123', 10);
+        if (role === 'farmer') {
+          user = await User.create({
+            name: 'Rameshwar Patil (रामेश्वर पाटिल)',
+            phone: '9876543210',
+            cleanPhone: '9876543210',
+            e164Phone: '+919876543210',
+            email: 'rameshwar.farmer@krishidrishti.in',
+            password: hashedPassword,
+            role: 'farmer',
+            isOnboarded: true,
+            isDemo: true,
+            languagePreference: 'hi',
+          });
+        } else {
+          user = await User.create({
+            name: 'Dr. Ananya Sharma (KVK Scientist)',
+            phone: '9876500001',
+            cleanPhone: '9876500001',
+            e164Phone: '+919876500001',
+            email: 'dr.ananya@kvk-agri.gov.in',
+            password: hashedPassword,
+            role: 'expert',
+            isOnboarded: true,
+            isDemo: true,
+            languagePreference: 'en',
+          });
+        }
+      }
+    } else {
+      user = persistentStore.getUserByPhone(targetPhone) || getStatelessUserByRole(role);
+    }
+
+    const authPayload = await buildAuthenticatedPayload(user, { rememberMe: false });
+    await logLoginEvent(req, {
+      userId: authPayload.user.id,
+      userName: authPayload.user.name,
+      phone: authPayload.user.phone,
+      role: authPayload.user.role,
+      eventType: 'login_success',
+      sessionStatus: 'active',
+    });
+
+    return res.json({
+      success: true,
+      ...authPayload,
     });
   } catch (error) {
     console.error('Demo login error:', error);
-    const fallbackUser = getStatelessUserByRole(req.body?.role || 'farmer');
-    const token = generateToken(fallbackUser._id);
-    res.json({
-      success: true,
-      token,
-      user: fallbackUser,
+    return res.status(500).json({
+      success: false,
+      code: 'SERVER_ERROR',
+      message: 'Failed to launch demo session.',
     });
   }
 };
@@ -671,21 +804,14 @@ const forgotPasswordSendOtp = async (req, res) => {
       return res.status(400).json({ success: false, code: 'MISSING_PHONE', message: 'Please provide your registered mobile number.' });
     }
 
-    const cleanPhone = to10DigitPhone(phone);
-    const e164Phone = normalizeToE164(phone);
-    if (!cleanPhone || cleanPhone.length !== 10) {
-      return res.status(400).json({ success: false, code: 'INVALID_PHONE', message: 'Please enter a valid 10-digit mobile number.' });
+    const parsedPhone = normalizePhone(phone);
+    if (!parsedPhone.isValid) {
+      return res.status(400).json({ success: false, code: 'INVALID_PHONE', message: parsedPhone.error });
     }
+    const { cleanPhone } = parsedPhone;
 
-    // Verify whether account exists in persistent store or MongoDB
-    let user = persistentStore.getUserByPhone(e164Phone);
-    if (!user && isDbConnected()) {
-      try {
-        user = await User.findOne({
-          $or: [{ phone: e164Phone }, { phone: cleanPhone }]
-        });
-      } catch (_) {}
-    }
+    // Verify whether account exists in MongoDB or persistent store
+    const { user } = await findUserByPhoneAcrossStores(cleanPhone);
 
     if (!user) {
       return res.status(404).json({
@@ -780,25 +906,37 @@ const forgotPasswordReset = async (req, res) => {
     const salt = await bcrypt.genSalt(10);
     const hashedPassword = await bcrypt.hash(newPassword, salt);
 
-    // 1. Update in persistent store using both E.164 and clean formats
-    const updatedStoreUser = persistentStore.updateUserPassword(e164Phone, hashedPassword) || persistentStore.updateUserPassword(cleanPhone, hashedPassword);
+    // 1. Update in persistent store using normalized formats
+    const updatedStoreUser = persistentStore.updateUserPassword(cleanPhone, hashedPassword) || persistentStore.updateUserPassword(e164Phone, hashedPassword);
 
-
-    // 2. Update in MongoDB if connected
+    // 2. Update in MongoDB if connected across all phone variants
+    let updatedMongoUser = null;
     if (isDbConnected()) {
       try {
-        await User.findOneAndUpdate({ phone: cleanPhone }, { password: hashedPassword, updatedAt: new Date() });
+        const variants = getPhoneLookupVariants(cleanPhone);
+        updatedMongoUser = await User.findOneAndUpdate(
+          { $or: [{ cleanPhone }, { phone: { $in: variants } }, { e164Phone }] },
+          { password: hashedPassword, cleanPhone, e164Phone, updatedAt: new Date() },
+          { new: true }
+        );
       } catch (mongoErr) {
         console.warn('MongoDB password update warning:', mongoErr.message);
       }
     }
 
-    if (!updatedStoreUser && !isDbConnected()) {
+    if (!updatedStoreUser && !updatedMongoUser) {
       return res.status(404).json({ success: false, code: 'ACCOUNT_NOT_FOUND', message: 'Account not found.' });
     }
 
     // Clear OTP state
     otpService.clearOtp(cleanPhone);
+    await logLoginEvent(req, {
+      userId: (updatedMongoUser?._id || updatedStoreUser?._id || '').toString() || null,
+      phone: cleanPhone,
+      role: (updatedMongoUser || updatedStoreUser)?.role || 'farmer',
+      eventType: 'password_reset',
+      sessionStatus: 'ended',
+    });
 
     return res.json({
       success: true,
@@ -827,10 +965,17 @@ const refreshSession = async (req, res) => {
       });
     }
 
-    // Support instant demo token refresh
+    // Support instant demo token refresh ONLY in non-production and NEVER for admin
     if (refreshToken.startsWith('krishi_demo_')) {
-      const role = refreshToken.includes('expert') ? 'expert' : (refreshToken.includes('admin') ? 'admin' : 'farmer');
-      const demoUser = persistentStore.getUserByRole(role);
+      if (IS_PRODUCTION || refreshToken.includes('admin')) {
+        return res.status(401).json({
+          success: false,
+          code: 'REFRESH_TOKEN_INVALID',
+          message: 'Demo refresh tokens are not allowed here.',
+        });
+      }
+      const role = refreshToken.includes('expert') ? 'expert' : 'farmer';
+      const demoUser = sanitizeUser(persistentStore.getUserByRole(role));
       const newAccess = `krishi_demo_jwt_token_${role}_2026`;
       return res.status(200).json({
         success: true,
@@ -862,7 +1007,7 @@ const refreshSession = async (req, res) => {
 
     const userId = decoded.id;
 
-    // Verify session in persistentStore
+    // Verify session in persistentStore or MongoDB
     const diskSession = persistentStore.getRefreshToken(refreshToken);
     let mongoSession = null;
 
@@ -875,7 +1020,6 @@ const refreshSession = async (req, res) => {
       } catch (_) {}
     }
 
-    // If neither store recognizes the refresh token as active
     if (!diskSession && !mongoSession) {
       return res.status(401).json({
         success: false,
@@ -888,7 +1032,7 @@ const refreshSession = async (req, res) => {
     let user = null;
     if (isDbConnected()) {
       try {
-        user = await User.findById(userId).select('-password');
+        user = await User.findById(userId).select('-password -refreshTokens');
       } catch (_) {}
     }
     if (!user) {
@@ -903,71 +1047,33 @@ const refreshSession = async (req, res) => {
       });
     }
 
-    const newAccessToken = generateAccessToken(userId);
+    if (user.accountStatus === 'suspended' || user.accountStatus === 'inactive') {
+      persistentStore.revokeRefreshToken(refreshToken);
+      return res.status(403).json({
+        success: false,
+        code: 'ACCOUNT_SUSPENDED',
+        message: 'Account has been suspended.'
+      });
+    }
+
     const rememberMe = Boolean(decoded.rememberMe ?? true);
+    const authPayload = await buildAuthenticatedPayload(user, {
+      rememberMe,
+      oldRefreshToken: refreshToken,
+    });
 
-    // Refresh token rotation
-    const newRefresh = generateRefreshToken(userId, rememberMe);
-    persistentStore.revokeRefreshToken(refreshToken);
-    persistentStore.saveRefreshToken(userId, newRefresh.token, newRefresh.expiresAt, rememberMe);
-
-    if (isDbConnected()) {
-      try {
-        await User.findByIdAndUpdate(userId, {
-          $pull: { refreshTokens: { token: refreshToken } }
-        });
-        await User.findByIdAndUpdate(userId, {
-          $push: {
-            refreshTokens: {
-              token: newRefresh.token,
-              expiresAt: newRefresh.expiresAt,
-              rememberMe,
-              createdAt: new Date()
-            }
-          }
-        });
-      } catch (_) {}
-    }
-
-    let profile = null;
-    let farm = null;
-    let currentCrop = null;
-
-    if (isDbConnected()) {
-      try {
-        profile = await FarmerProfile.findOne({ userId });
-        farm = await Farm.findOne({ farmerId: userId });
-        currentCrop = await Crop.findOne({ farmerId: userId, isCurrent: true });
-      } catch (_) {}
-    }
-
-    const storeData = persistentStore.getDashboardForUser(userId);
-    if (storeData) {
-      if (!profile) profile = storeData.profile;
-      if (!farm) farm = storeData.farm;
-      if (!currentCrop) currentCrop = storeData.currentCrop;
-    }
-    const fields = persistentStore.getFields(userId);
+    await logLoginEvent(req, {
+      userId: authPayload.user.id,
+      userName: authPayload.user.name,
+      phone: authPayload.user.phone,
+      role: authPayload.user.role,
+      eventType: 'refresh',
+      sessionStatus: 'refreshed',
+    });
 
     return res.status(200).json({
       success: true,
-      accessToken: newAccessToken,
-      token: newAccessToken,
-      refreshToken: newRefresh.token,
-      user: {
-        id: user._id || user.id,
-        _id: user._id || user.id,
-        name: user.name,
-        phone: user.phone,
-        email: user.email,
-        role: user.role,
-        isOnboarded: user.isOnboarded,
-        languagePreference: user.languagePreference || 'hi',
-      },
-      profile: profile || null,
-      farm: farm || (fields && fields[0]) || null,
-      currentCrop: currentCrop || null,
-      fields: fields || [],
+      ...authPayload,
     });
   } catch (err) {
     console.error('[RefreshSession] Unexpected error:', err);
@@ -1005,6 +1111,17 @@ const logoutUser = async (req, res) => {
       }
     }
 
+    if (userId || refreshToken) {
+      await logLoginEvent(req, {
+        userId: userId ? String(userId) : null,
+        userName: req.user?.name || '',
+        phone: req.user?.phone || '',
+        role: req.user?.role || 'unknown',
+        eventType: 'logout',
+        sessionStatus: 'ended',
+      });
+    }
+
     return res.status(200).json({
       success: true,
       message: 'Logged out successfully. All user and farm data preserved.'
@@ -1018,6 +1135,7 @@ const logoutUser = async (req, res) => {
 module.exports = {
   register,
   login,
+  adminLogin,
   loginFarmer: login,
   sanitizePhone: persistentStore.to10DigitPhone,
   demoLogin,

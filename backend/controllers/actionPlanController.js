@@ -4,11 +4,12 @@ const { isDbConnected, getStatelessActionPlans, toggleStatelessActionPlan } = re
 // @desc Get all action plans & tasks for farmer
 // @route GET /api/action-plans
 const getActionPlans = async (req, res) => {
+  const userId = (req.user._id || req.user.id).toString();
   try {
     if (!isDbConnected()) {
       return res.json({
         success: true,
-        data: getStatelessActionPlans()
+        data: getStatelessActionPlans(userId)
       });
     }
 
@@ -34,7 +35,7 @@ const getActionPlans = async (req, res) => {
   } catch (error) {
     res.json({
       success: true,
-      data: getStatelessActionPlans()
+      data: getStatelessActionPlans(userId)
     });
   }
 };

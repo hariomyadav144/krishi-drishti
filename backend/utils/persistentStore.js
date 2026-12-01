@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const bcrypt = require('bcryptjs');
+const { normalizePhone: parsePhone, sanitizeUser } = require('./authSecurity');
 
 // Database storage file path
 const DATA_DIR = path.join(__dirname, '..', 'data');
@@ -17,21 +18,17 @@ if (!fs.existsSync(DATA_DIR)) {
 
 /**
  * Normalizes any Indian mobile number into standard E.164 format: +91XXXXXXXXXX
- * Handles formats like: 9876543210, +91 98765 43210, 09876543210, +919876543210
  */
 function normalizeToE164(phone) {
-  if (!phone) return '';
-  const tenDigit = to10DigitPhone(phone);
-  return tenDigit.length === 10 ? `+91${tenDigit}` : '';
+  return parsePhone(phone).e164Phone;
 }
 
 /**
  * Returns clean 10-digit phone string without country code
- * Strips all spaces, dashes, parentheses and +91 prefix
  */
 function to10DigitPhone(phone) {
-  if (!phone) return '';
-  return String(phone).replace(/\D/g, '').slice(-10);
+  const res = parsePhone(phone);
+  return res.isValid ? res.cleanPhone : '';
 }
 
 // Backward compatibility alias: returns clean 10-digit phone string
@@ -184,7 +181,54 @@ let dbState = {
   alerts: [],
   cropScans: [],
   refreshTokens: [],
+  loginActivities: [],
+  adminAuditLogs: [],
 };
+
+/**
+ * Non-destructive normalization migration for existing users on load.
+ * Preserves all IDs, passwords, fields, crops, and timestamps while unifying phone format.
+ */
+function migrateExistingUsersInPlace() {
+  let mutated = false;
+  dbState.users = (dbState.users || []).map((u) => {
+    if (!u) return u;
+    const copy = { ...u };
+    const { isValid, cleanPhone, e164Phone } = parsePhone(copy.cleanPhone || copy.phone);
+    if (isValid) {
+      if (copy.phone !== cleanPhone) {
+        copy.phone = cleanPhone;
+        mutated = true;
+      }
+      if (copy.cleanPhone !== cleanPhone) {
+        copy.cleanPhone = cleanPhone;
+        mutated = true;
+      }
+      if (copy.e164Phone !== e164Phone) {
+        copy.e164Phone = e164Phone;
+        mutated = true;
+      }
+    }
+    if (!copy.accountStatus) {
+      copy.accountStatus = 'active';
+      mutated = true;
+    }
+    if (typeof copy.isDemo !== 'boolean') {
+      copy.isDemo = String(copy._id || copy.id || '').includes('_demo_');
+      mutated = true;
+    }
+    if (copy.isDemo && !copy.password) {
+      // Ensure demo users also have a real bcrypt hash rather than empty password strings
+      const demoDefaultPwd = copy.role === 'admin'
+        ? (process.env.ADMIN_BOOTSTRAP_PASSWORD || 'FasalAdmin@2026!')
+        : 'password123';
+      copy.password = bcrypt.hashSync(demoDefaultPwd, 10);
+      mutated = true;
+    }
+    return copy;
+  });
+  return mutated;
+}
 
 /**
  * Load database atomically from disk
@@ -205,13 +249,16 @@ function loadDatabase() {
           alerts: parsed.alerts || [],
           cropScans: parsed.cropScans || [],
           refreshTokens: parsed.refreshTokens || [],
+          loginActivities: parsed.loginActivities || [],
+          adminAuditLogs: parsed.adminAuditLogs || [],
         };
         // Ensure default demo users always exist if missing
         DEFAULT_DEMO_USERS.forEach(demo => {
-          if (!dbState.users.some(u => u.phone === demo.phone)) {
+          if (!dbState.users.some(u => (u.cleanPhone || to10DigitPhone(u.phone)) === demo.phone)) {
             dbState.users.unshift({ ...demo });
           }
         });
+        const migrated = migrateExistingUsersInPlace();
         if (!dbState.profiles['usr_farmer_demo_01']) {
           dbState.profiles['usr_farmer_demo_01'] = { ...DEFAULT_DEMO_PROFILE };
         }
@@ -226,6 +273,9 @@ function loadDatabase() {
         } else if (!dbState.fields['usr_farmer_demo_01'].some(f => f.id === 'field_kipm_paddy_01' || f.fieldName?.toLowerCase().includes('kipm'))) {
           dbState.fields['usr_farmer_demo_01'].unshift({ ...DEFAULT_KIPM_PADDY_FIELD });
         }
+        if (migrated) {
+          persistDatabase();
+        }
         console.log(`[PersistentStore] Successfully loaded persistent database. Total users: ${dbState.users.length}`);
         return;
       }
@@ -234,6 +284,7 @@ function loadDatabase() {
     console.error('[PersistentStore] Error loading DB from disk, initializing fresh:', err.message);
   }
 
+  migrateExistingUsersInPlace();
   // Initialize file if not found
   persistDatabase();
 }
@@ -273,8 +324,12 @@ const persistentStore = {
   save: persistDatabase,
 
   // User queries
-  getAllUsers() {
-    return [...dbState.users];
+  getAllUsers({ includeFieldsCount = false } = {}) {
+    return dbState.users.map(u => {
+      const uid = (u._id || u.id || '').toString();
+      const extra = includeFieldsCount ? { fieldsCount: (dbState.fields[uid] || []).length } : {};
+      return sanitizeUser(u, extra);
+    });
   },
 
   getUserById(id) {
@@ -291,13 +346,13 @@ const persistentStore = {
 
   getUserByPhone(phone) {
     if (!phone) return null;
-    const cleanInput = String(phone).replace(/\D/g, '').slice(-10);
-    if (!cleanInput || cleanInput.length !== 10) return null;
+    const parsed = parsePhone(phone);
+    if (!parsed.isValid) return null;
 
     const user = dbState.users.find(u => {
-      if (!u || !u.phone) return false;
-      const uClean = String(u.phone).replace(/\D/g, '').slice(-10);
-      return uClean === cleanInput;
+      if (!u || (!u.phone && !u.cleanPhone)) return false;
+      const uParsed = parsePhone(u.cleanPhone || u.phone);
+      return uParsed.cleanPhone === parsed.cleanPhone;
     });
     return user ? { ...user } : null;
   },
@@ -319,12 +374,13 @@ const persistentStore = {
    * Register a new user permanently
    */
   registerUser(userData) {
-    const cleanPhone = String(userData.phone).replace(/\D/g, '').slice(-10);
-    if (!cleanPhone || cleanPhone.length !== 10) {
-      const err = new Error('Please enter a valid 10-digit mobile number.');
+    const parsedPhone = parsePhone(userData.phone);
+    if (!parsedPhone.isValid) {
+      const err = new Error(parsedPhone.error || 'Please enter a valid 10-digit mobile number.');
       err.code = 'INVALID_PHONE';
       throw err;
     }
+    const cleanPhone = parsedPhone.cleanPhone;
 
     const existingUser = this.getUserByPhone(cleanPhone);
     if (existingUser) {
@@ -344,7 +400,7 @@ const persistentStore = {
 
     const newId = userData._id || userData.id || `usr_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
     const effectiveCrop = userData.mainCrop || userData.crop || '';
-    const e164Phone = `+91${cleanPhone}`;
+    const e164Phone = parsedPhone.e164Phone;
 
     const newUser = {
       _id: newId,
@@ -353,12 +409,14 @@ const persistentStore = {
       phone: cleanPhone,
       cleanPhone: cleanPhone,
       e164Phone: e164Phone,
-      email: userData.email ? userData.email.trim() : '',
-      password: userData.password, // securely hashed before passing or in controller
-      role: userData.role || 'farmer',
+      email: userData.email ? userData.email.trim().toLowerCase() : '',
+      password: userData.password,
+      role: userData.role === 'admin' && userData.allowAdminRole ? 'admin' : (userData.role === 'expert' && userData.allowExpertRole ? 'expert' : 'farmer'),
       isOnboarded: !!(userData.state && effectiveCrop),
       languagePreference: userData.languagePreference || 'hi',
-      isDemo: false,
+      accountStatus: 'active',
+      isDemo: Boolean(userData.isDemo),
+      lastLoginAt: new Date().toISOString(),
       createdAt: new Date().toISOString(),
     };
 
@@ -850,6 +908,80 @@ const persistentStore = {
     if (!farmerId) return [];
     return dbState.cropScans.filter(s => s.farmerId === farmerId);
   },
+
+  // Security & Admin Audit Logs
+  recordLoginActivity(entry = {}) {
+    if (!Array.isArray(dbState.loginActivities)) dbState.loginActivities = [];
+    const record = {
+      _id: `lact_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`,
+      userId: entry.userId || null,
+      userName: entry.userName || '',
+      phone: entry.phone || '',
+      role: entry.role || 'unknown',
+      eventType: entry.eventType || 'login_success',
+      sessionStatus: entry.sessionStatus || 'active',
+      failureReason: entry.failureReason || '',
+      deviceInfo: entry.deviceInfo || { browser: 'Unknown', os: 'Unknown', deviceType: 'unknown', userAgentSummary: '' },
+      networkTag: entry.networkTag || '',
+      locationNotice: 'Not collected (privacy-by-default; device metadata only)',
+      timestamp: entry.timestamp || new Date().toISOString(),
+    };
+    dbState.loginActivities.unshift(record);
+    if (dbState.loginActivities.length > 500) {
+      dbState.loginActivities = dbState.loginActivities.slice(0, 500);
+    }
+    persistDatabase();
+    return { ...record };
+  },
+
+  getLoginActivities(limit = 100) {
+    if (!Array.isArray(dbState.loginActivities)) return [];
+    return dbState.loginActivities.slice(0, limit);
+  },
+
+  recordAdminAuditLog(entry = {}) {
+    if (!Array.isArray(dbState.adminAuditLogs)) dbState.adminAuditLogs = [];
+    const record = {
+      _id: `aaud_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`,
+      adminId: entry.adminId || null,
+      adminName: entry.adminName || '',
+      action: entry.action || 'view',
+      targetUserId: entry.targetUserId || null,
+      details: entry.details || {},
+      deviceInfo: entry.deviceInfo || { browser: 'Unknown', os: 'Unknown', deviceType: 'unknown' },
+      timestamp: entry.timestamp || new Date().toISOString(),
+    };
+    dbState.adminAuditLogs.unshift(record);
+    if (dbState.adminAuditLogs.length > 300) {
+      dbState.adminAuditLogs = dbState.adminAuditLogs.slice(0, 300);
+    }
+    persistDatabase();
+    return { ...record };
+  },
+
+  getAdminAuditLogs(limit = 100) {
+    if (!Array.isArray(dbState.adminAuditLogs)) return [];
+    return dbState.adminAuditLogs.slice(0, limit);
+  },
+
+  getStoreStats() {
+    const users = dbState.users || [];
+    const fieldsList = Object.values(dbState.fields || {}).flat();
+    const cropsList = Object.values(dbState.crops || {}).flat();
+    return {
+      totalUsers: users.length,
+      totalFarmers: users.filter(u => (u.role || 'farmer') === 'farmer').length,
+      totalExperts: users.filter(u => u.role === 'expert').length,
+      totalAdmins: users.filter(u => u.role === 'admin').length,
+      totalFarms: Object.keys(dbState.farms || {}).length + fieldsList.length,
+      totalFields: fieldsList.length,
+      totalCrops: cropsList.length,
+      totalAnalyses: (dbState.cropScans || []).length,
+      activeAlerts: (dbState.alerts || []).filter(a => !a.isRead).length,
+      activeSessions: (dbState.refreshTokens || []).filter(rt => rt && new Date(rt.expiresAt) > new Date()).length,
+    };
+  },
+
   reload() {
     loadDatabase();
   },

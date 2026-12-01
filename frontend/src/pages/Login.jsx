@@ -6,7 +6,7 @@ import api, { normalizePhone } from '../services/api';
 import ShareFasalDrishti from '../components/ShareFasalDrishti';
 import { FASAL_DRISHTI_URL, FASAL_DRISHTI_QR_DATA_URL } from '../utils/qrCodeAsset';
 
-export default function Login({ onNavigateRegister }) {
+export default function Login({ onNavigateRegister, onNavigateAdmin }) {
   const { login, demoLogin } = useAuth();
   const { t, lang, setLanguage } = useLanguage();
 
@@ -409,17 +409,17 @@ export default function Login({ onNavigateRegister }) {
                 </button>
               </form>
 
-              {/* Quick 1-Click Demo Login Personas */}
+              {/* Quick 1-Click Demo Login Personas (Farmer & Expert only) */}
               <div className="mt-6 pt-5 border-t border-slate-100">
                 <p className="text-[11px] font-bold text-slate-500 uppercase tracking-wider text-center mb-3">
                   ⚡ {t('auth.demoPersonasTitle', 'Instant 1-Click Demo Personas')}
                 </p>
-                <div className="grid grid-cols-3 gap-2">
+                <div className="grid grid-cols-2 gap-2.5">
                   <button
                     type="button"
                     id="demo-farmer-btn"
                     onClick={() => handleDemo('farmer')}
-                    className="p-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-900 text-center transition flex flex-col items-center gap-1 text-[11px] font-bold active:scale-95"
+                    className="p-2.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-900 text-center transition flex flex-col items-center gap-1 text-[11px] font-bold active:scale-95"
                   >
                     <span>👨‍🌾</span>
                     <span>{t('auth.farmerDemo', 'Farmer Demo')}</span>
@@ -429,25 +429,15 @@ export default function Login({ onNavigateRegister }) {
                     type="button"
                     id="demo-expert-btn"
                     onClick={() => handleDemo('expert')}
-                    className="p-2 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-900 text-center transition flex flex-col items-center gap-1 text-[11px] font-bold active:scale-95"
+                    className="p-2.5 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-900 text-center transition flex flex-col items-center gap-1 text-[11px] font-bold active:scale-95"
                   >
                     <span>👨‍🔬</span>
                     <span>{t('auth.expertDemo', 'Expert Demo')}</span>
                   </button>
-
-                  <button
-                    type="button"
-                    id="demo-admin-btn"
-                    onClick={() => handleDemo('admin')}
-                    className="p-2 rounded-xl bg-purple-50 hover:bg-purple-100 border border-purple-200 text-purple-900 text-center transition flex flex-col items-center gap-1 text-[11px] font-bold active:scale-95"
-                  >
-                    <span>⚙️</span>
-                    <span>{t('auth.adminDemo', 'Admin Demo')}</span>
-                  </button>
                 </div>
               </div>
 
-              <div className="mt-5 text-center">
+              <div className="mt-5 text-center space-y-2">
                 <p className="text-xs text-slate-600">
                   {t('auth.dontHaveAccount', "Don't have an account?")}{' '}
                   <button
@@ -457,6 +447,22 @@ export default function Login({ onNavigateRegister }) {
                     className="font-bold text-agri-700 hover:text-agri-800 underline ml-1"
                   >
                     {t('auth.registerLink', 'Register')}
+                  </button>
+                </p>
+                <p className="text-[11px] text-slate-400">
+                  <button
+                    type="button"
+                    id="login-to-admin-btn"
+                    onClick={() => {
+                      if (typeof onNavigateAdmin === 'function') {
+                        onNavigateAdmin();
+                      } else {
+                        window.location.hash = '#/admin-login';
+                      }
+                    }}
+                    className="font-semibold text-slate-500 hover:text-purple-700 underline"
+                  >
+                    Administrator Portal →
                   </button>
                 </p>
               </div>

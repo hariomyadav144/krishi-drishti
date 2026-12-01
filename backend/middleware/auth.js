@@ -2,6 +2,28 @@ const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 const persistentStore = require('../utils/persistentStore');
 const { isDbConnected, getStatelessUserById, getStatelessUserByRole } = require('../utils/statelessStore');
+const { sanitizeUser } = require('../utils/authSecurity');
+
+const JWT_SECRET = process.env.JWT_SECRET || 'krishi_drishti_secret_key_2026_smart_farming';
+const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+
+async function resolveAuthenticatedUser(userId) {
+  if (!userId) return null;
+
+  if (isDbConnected()) {
+    try {
+      const dbUser = await User.findById(userId).select('-password -refreshTokens');
+      if (dbUser) return dbUser;
+    } catch (dbErr) {
+      if (dbErr.name !== 'CastError') {
+        console.warn('MongoDB query warning in auth middleware:', dbErr.message);
+      }
+    }
+  }
+
+  const storeUser = persistentStore.getUserById(userId) || getStatelessUserById(userId);
+  return storeUser ? sanitizeUser(storeUser) : null;
+}
 
 const protect = async (req, res, next) => {
   let token;
@@ -10,74 +32,34 @@ const protect = async (req, res, next) => {
   }
 
   if (!token) {
-    return res.status(401).json({ success: false, message: 'Not authorized to access this route. No token provided.' });
+    return res.status(401).json({ success: false, code: 'NO_TOKEN', message: 'Not authorized to access this route. No token provided.' });
   }
 
-  // Support instant demo tokens
+  // Static demo tokens are disallowed in production and NEVER permitted for admin role
   if (token.startsWith('krishi_demo_jwt_token_')) {
-    let role = 'farmer';
-    if (token.includes('expert')) role = 'expert';
-    if (token.includes('admin')) role = 'admin';
-    req.user = getStatelessUserByRole(role);
+    if (IS_PRODUCTION || token.includes('admin')) {
+      return res.status(401).json({ success: false, code: 'INVALID_TOKEN', message: 'Invalid or disallowed demo token.' });
+    }
+    const role = token.includes('expert') ? 'expert' : 'farmer';
+    req.user = sanitizeUser(getStatelessUserByRole(role));
     return next();
   }
 
   try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET || 'krishi_drishti_secret_key_2026_smart_farming');
+    const decoded = jwt.verify(token, JWT_SECRET);
+    const user = await resolveAuthenticatedUser(decoded.id);
 
-    if (isDbConnected()) {
-      try {
-        const user = await User.findById(decoded.id).select('-password');
-        if (user) {
-          req.user = user;
-          return next();
-        }
-      } catch (dbErr) {
-        console.warn('MongoDB query warning in auth middleware:', dbErr.message);
-      }
+    if (!user) {
+      return res.status(401).json({ success: false, code: 'ACCOUNT_NOT_FOUND', message: 'User account not found or session expired.' });
     }
 
-    // Persistent store lookup by ID from decoded token
-    const storeUser = persistentStore.getUserById(decoded.id) || getStatelessUserById(decoded.id);
-    if (!storeUser) {
-      return res.status(401).json({ success: false, message: 'User account not found or session expired.' });
+    if (user.accountStatus === 'suspended' || user.accountStatus === 'inactive') {
+      return res.status(403).json({ success: false, code: 'ACCOUNT_SUSPENDED', message: 'Your account has been suspended or deactivated. Contact support.' });
     }
-    req.user = storeUser;
+
+    req.user = user;
     next();
   } catch (err) {
-    // If token verification fails, check if it's an explicit demo token
-    if (token && token.startsWith('krishi_demo_jwt_token_')) {
-      let role = 'farmer';
-      if (token.includes('expert')) role = 'expert';
-      if (token.includes('admin')) role = 'admin';
-      req.user = getStatelessUserByRole(role);
-      return next();
-    }
-
-    // PERMANENT LOGIN: Token expiry alone MUST NEVER drop authenticated farmer session
-    // (unless strict authentication enforcement is requested)
-    if (err.name === 'TokenExpiredError' && req.headers?.['x-strict-auth'] !== 'true') {
-      try {
-        const decoded = jwt.decode(token);
-        if (decoded && decoded.id) {
-          if (isDbConnected()) {
-            try {
-              const dbUser = await User.findById(decoded.id).select('-password');
-              if (dbUser) {
-                req.user = dbUser;
-                return next();
-              }
-            } catch (_) {}
-          }
-          const storeUser = persistentStore.getUserById(decoded.id) || getStatelessUserById(decoded.id);
-          if (storeUser) {
-            req.user = storeUser;
-            return next();
-          }
-        }
-      } catch (_) {}
-    }
-
     const isExpired = err.name === 'TokenExpiredError';
     return res.status(401).json({
       success: false,
@@ -92,6 +74,7 @@ const authorize = (...roles) => {
     if (!req.user || !roles.includes(req.user.role)) {
       return res.status(403).json({
         success: false,
+        code: 'FORBIDDEN',
         message: `User role '${req.user ? req.user.role : 'guest'}' is not authorized to access this route.`
       });
     }
@@ -110,30 +93,21 @@ const optionalProtect = async (req, res, next) => {
   }
 
   if (token.startsWith('krishi_demo_jwt_token_')) {
-    let role = 'farmer';
-    if (token.includes('expert')) role = 'expert';
-    if (token.includes('admin')) role = 'admin';
-    req.user = getStatelessUserByRole(role);
+    if (!IS_PRODUCTION && !token.includes('admin')) {
+      const role = token.includes('expert') ? 'expert' : 'farmer';
+      req.user = sanitizeUser(getStatelessUserByRole(role));
+    }
     return next();
   }
 
   try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET || 'krishi_drishti_secret_key_2026_smart_farming');
-    if (isDbConnected()) {
-      try {
-        const user = await User.findById(decoded.id).select('-password');
-        if (user) {
-          req.user = user;
-          return next();
-        }
-      } catch (_) {}
+    const decoded = jwt.verify(token, JWT_SECRET);
+    const user = await resolveAuthenticatedUser(decoded.id);
+    if (user && user.accountStatus !== 'suspended' && user.accountStatus !== 'inactive') {
+      req.user = user;
     }
-    req.user = persistentStore.getUserById(decoded.id) || getStatelessUserById(decoded.id);
-  } catch (err) {
-    // Gracefully continue for demo tokens or unverified guests
-    if (token && token.includes('demo')) {
-      req.user = getStatelessUserByRole('farmer');
-    }
+  } catch (_) {
+    // Unverified guest continues with req.user unset
   }
   next();
 };

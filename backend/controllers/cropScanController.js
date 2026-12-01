@@ -450,6 +450,11 @@ const getCropScanById = async (req, res) => {
       if (!scan) {
         return res.status(404).json({ success: false, message: 'Crop scan record not found.' });
       }
+      const ownerId = (scan.farmerId || '').toString();
+      const requesterId = (req.user._id || req.user.id || '').toString();
+      if (ownerId && requesterId && ownerId !== requesterId && req.user.role === 'farmer') {
+        return res.status(403).json({ success: false, message: 'Forbidden. You do not have access to this record.' });
+      }
       return res.status(200).json({ success: true, data: scan });
     }
 

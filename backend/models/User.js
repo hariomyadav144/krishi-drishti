@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { normalizePhone } = require('../utils/authSecurity');
 
 const userSchema = new mongoose.Schema({
   name: {
@@ -11,6 +12,18 @@ const userSchema = new mongoose.Schema({
     required: true,
     unique: true,
     trim: true,
+  },
+  cleanPhone: {
+    type: String,
+    unique: true,
+    sparse: true,
+    trim: true,
+    index: true,
+  },
+  e164Phone: {
+    type: String,
+    trim: true,
+    index: true,
   },
   email: {
     type: String,
@@ -40,10 +53,22 @@ const userSchema = new mongoose.Schema({
     type: Boolean,
     default: false,
   },
+  isDemo: {
+    type: Boolean,
+    default: false,
+  },
   accountStatus: {
     type: String,
     enum: ['active', 'suspended', 'inactive'],
     default: 'active',
+  },
+  failedLoginAttempts: {
+    type: Number,
+    default: 0,
+  },
+  lockUntil: {
+    type: Date,
+    default: null,
   },
   lastLoginAt: {
     type: Date,
@@ -64,6 +89,24 @@ const userSchema = new mongoose.Schema({
   updatedAt: {
     type: Date,
     default: Date.now,
+  },
+});
+
+userSchema.pre('save', function syncNormalizedPhone(next) {
+  const { cleanPhone, e164Phone } = normalizePhone(this.cleanPhone || this.phone);
+  if (cleanPhone) {
+    this.cleanPhone = cleanPhone;
+    this.e164Phone = e164Phone;
+  }
+  this.updatedAt = new Date();
+  next();
+});
+
+userSchema.set('toJSON', {
+  transform: (_doc, ret) => {
+    delete ret.password;
+    delete ret.refreshTokens;
+    return ret;
   },
 });
 

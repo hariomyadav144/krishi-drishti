@@ -32,6 +32,7 @@ const cropHealthRoutes = require('./routes/cropHealthRoutes');
 const appVersionRoutes = require('./routes/appVersionRoutes');
 
 const app = express();
+app.set('trust proxy', 1);
 
 // Transparent URL rewrite middleware: prevents any duplicate /api/api/ issues
 app.use((req, res, next) => {
@@ -41,38 +42,49 @@ app.use((req, res, next) => {
   next();
 });
 
-// Robust CORS configuration supporting production GitHub Pages and localhost
+// Strict CORS configuration supporting GitHub Pages, Capacitor apps, configured origins, and local dev
+const envOrigins = (process.env.CORS_ORIGINS || '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+
 const allowedOrigins = [
-  'https://ariomyadav144.github.io',
   'https://hariomyadav144.github.io',
+  'https://localhost',
+  'capacitor://localhost',
   'http://localhost:5173',
   'http://localhost:3000',
   'http://127.0.0.1:5173',
   'http://127.0.0.1:3000',
+  ...envOrigins,
 ];
 
-app.use(cors({
+const corsOptions = {
   origin: (origin, callback) => {
-    // Allow server-to-server, curl, mobile apps, and tools with no origin header
+    // Allow server-to-server, curl, mobile native clients with no Origin header
     if (!origin) return callback(null, true);
 
     if (
       allowedOrigins.includes(origin) ||
-      origin.endsWith('.github.io') ||
+      origin === 'https://hariomyadav144.github.io' ||
       origin.startsWith('http://localhost:') ||
       origin.startsWith('http://127.0.0.1:')
     ) {
       return callback(null, true);
     }
-    // Permissive callback for cloud deployments
-    return callback(null, true);
-  },
-  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept'],
-  credentials: true,
-}));
 
-app.options('*', cors());
+    if (process.env.NODE_ENV !== 'production') {
+      return callback(null, true);
+    }
+    return callback(new Error(`Origin ${origin} not allowed by CORS policy`), false);
+  },
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept', 'X-Refresh-Token'],
+  credentials: true,
+};
+
+app.use(cors(corsOptions));
+app.options('*', cors(corsOptions));
 app.use(express.json({ limit: '25mb' }));
 app.use(express.urlencoded({ extended: true, limit: '25mb' }));
 
@@ -123,10 +135,14 @@ app.use('/app', appVersionRoutes);
 
 // Health check endpoints (supports both /health and /api/health)
 const healthHandler = (req, res) => {
+  const mongoose = require('mongoose');
+  const mongoConnected = Boolean(mongoose.connection && mongoose.connection.readyState === 1);
   const isGeminiConfigured = Boolean(getApiKey());
   res.status(200).json({
     status: 'ok',
     success: true,
+    mongoConnected,
+    databaseMode: mongoConnected ? 'mongodb' : 'persistent_disk_json',
     geminiConfigured: isGeminiConfigured,
     model: getActiveModel(),
     app: 'FASAL DRISHTI API',
@@ -207,6 +223,19 @@ async function startServer() {
         if (count === 0) {
           console.log('[Startup] Empty database detected. Auto-populating initial dataset...');
           await seedDatabase();
+        } else {
+          // Non-destructive backfill for existing MongoDB users missing normalized phone fields
+          const { normalizePhone } = require('./utils/authSecurity');
+          const unnormalized = await User.find({ $or: [{ cleanPhone: { $exists: false } }, { cleanPhone: null }] }).limit(500);
+          for (const u of unnormalized) {
+            const parsed = normalizePhone(u.phone);
+            if (parsed.isValid) {
+              u.cleanPhone = parsed.cleanPhone;
+              u.e164Phone = parsed.e164Phone;
+              if (!u.accountStatus) u.accountStatus = 'active';
+              await u.save().catch(() => {});
+            }
+          }
         }
       } catch (seedErr) {
         console.warn('[Startup] Initial seeding check warning:', seedErr.message);

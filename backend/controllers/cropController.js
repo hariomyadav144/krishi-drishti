@@ -1,19 +1,20 @@
 const Crop = require('../models/Crop');
 const Farm = require('../models/Farm');
-const { isDbConnected, getStatelessCrops } = require('../utils/statelessStore');
+const { isDbConnected, getStatelessCrops, addStatelessCrop, deleteStatelessCrop } = require('../utils/statelessStore');
 
 // @desc Get all crops for farmer
 // @route GET /api/crops
 const getCrops = async (req, res) => {
+  const userId = (req.user._id || req.user.id).toString();
   try {
     if (!isDbConnected()) {
-      const crops = getStatelessCrops();
+      const crops = getStatelessCrops(userId);
       return res.json({ success: true, count: crops.length, data: crops });
     }
     const crops = await Crop.find({ farmerId: req.user._id }).sort({ isCurrent: -1, createdAt: -1 });
     res.json({ success: true, count: crops.length, data: crops });
   } catch (error) {
-    const crops = getStatelessCrops();
+    const crops = getStatelessCrops(userId);
     res.json({ success: true, count: crops.length, data: crops });
   }
 };
@@ -21,8 +22,13 @@ const getCrops = async (req, res) => {
 // @desc Add new crop
 // @route POST /api/crops
 const addCrop = async (req, res) => {
+  const userId = (req.user._id || req.user.id).toString();
   try {
     const { cropName, variety, cropStage, areaAllocated, plantingDate, notes } = req.body;
+    if (!isDbConnected()) {
+      const crop = addStatelessCrop(userId, { cropName, variety, cropStage, areaAllocated, plantingDate, notes });
+      return res.status(201).json({ success: true, data: crop });
+    }
     let farm = await Farm.findOne({ farmerId: req.user._id });
     if (!farm) {
       farm = await Farm.create({ farmerId: req.user._id, farmName: 'Primary Farm' });

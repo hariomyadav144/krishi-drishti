@@ -1,16 +1,15 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
 import axios from 'axios';
-import api, { normalizeToE164, to10DigitPhone, DEFAULT_PRODUCTION_API_URL } from '../services/api';
-import { fetchSavedFields } from '../services/fieldService';
+import api, { normalizeToE164, to10DigitPhone, normalizeBackendApiUrl, DEFAULT_PRODUCTION_API_URL } from '../services/api';
+import { fetchSavedFields, getActiveFarmId, activateFarm } from '../services/fieldService';
 import {
   MOCK_FARMER_USER,
   MOCK_EXPERT_USER,
-  MOCK_ADMIN_USER,
   MOCK_PROFILE,
   MOCK_FARM,
   MOCK_CURRENT_CROP,
 } from '../services/mockFallback';
-import { FeatureRecoveryStrategy, RecoveryManager, LogLevel } from '../selfHealing/index.js';
+import { RecoveryManager, LogLevel } from '../selfHealing/index.js';
 
 const AuthContext = createContext();
 
@@ -169,47 +168,16 @@ const persistSession = (token, user, profile, farm, currentCrop, refreshToken = 
 };
 
 /**
- * 3. Permanent Client-Side Registered Users Registry
- * Ensures registered users are NEVER lost even across server restarts or reloads.
+ * Clears legacy unverified local registry cache on app boot.
  */
-const saveRegisteredUserLocally = (userData, token = '') => {
-  if (typeof window === 'undefined' || !userData) return;
+const purgeLegacyLocalAuthRegistry = () => {
+  if (typeof window === 'undefined') return;
   try {
-    const cleanPhone = sanitize10DigitPhone(userData.phone);
-    if (!cleanPhone || cleanPhone.length !== 10) return;
-    const raw = localStorage.getItem('fasal_registered_users');
-    let users = raw ? JSON.parse(raw) : [];
-    if (!Array.isArray(users)) users = [];
-    const idx = users.findIndex(u => sanitize10DigitPhone(u.phone) === cleanPhone);
-    const entry = {
-      ...userData,
-      phone: cleanPhone,
-      token: token || userData.token || '',
-      updatedAt: new Date().toISOString()
-    };
-    if (idx >= 0) {
-      users[idx] = { ...users[idx], ...entry };
-    } else {
-      users.push(entry);
+    localStorage.removeItem('fasal_registered_users');
+    if (localStorage.getItem('krishi_demo_role') === 'admin') {
+      localStorage.removeItem('krishi_demo_role');
     }
-    localStorage.setItem('fasal_registered_users', JSON.stringify(users));
-  } catch (e) {
-    console.warn('[AuthContext] Failed to save registered user locally:', e);
-  }
-};
-
-const findRegisteredUserLocally = (phone) => {
-  if (typeof window === 'undefined' || !phone) return null;
-  try {
-    const cleanPhone = sanitize10DigitPhone(phone);
-    const raw = localStorage.getItem('fasal_registered_users');
-    if (!raw) return null;
-    const users = JSON.parse(raw);
-    if (!Array.isArray(users)) return null;
-    return users.find(u => sanitize10DigitPhone(u.phone) === cleanPhone) || null;
-  } catch (_) {
-    return null;
-  }
+  } catch (_) {}
 };
 
 export const AuthProvider = ({ children }) => {
@@ -263,6 +231,7 @@ export const AuthProvider = ({ children }) => {
   // Revalidate or restore user session in background
   useEffect(() => {
     let isMounted = true;
+    purgeLegacyLocalAuthRegistry();
 
     const fetchUser = async () => {
       const activeToken = token || localStorage.getItem('krishi_token');
@@ -273,11 +242,22 @@ export const AuthProvider = ({ children }) => {
       }
 
       const cachedUser = user || safeParse('krishi_user');
+      // Disallow client-side admin demo bypass
+      if (cachedUser?.role === 'admin' && String(activeToken || '').startsWith('krishi_demo_jwt_token_')) {
+        persistSession(null, null, null, null, null, null);
+        if (isMounted) {
+          setToken(null);
+          setUserState(null);
+          setIsLoading(false);
+        }
+        return;
+      }
+
       const isDemoSession = activeToken && (activeToken.startsWith('krishi_demo_jwt_token_') || !!localStorage.getItem('krishi_demo_role'));
 
       if (!cachedUser && isDemoSession) {
-        const role = localStorage.getItem('krishi_demo_role') || 'farmer';
-        const fallbackUser = role === 'admin' ? MOCK_ADMIN_USER : (role === 'expert' ? MOCK_EXPERT_USER : MOCK_FARMER_USER);
+        const role = localStorage.getItem('krishi_demo_role') === 'expert' ? 'expert' : 'farmer';
+        const fallbackUser = role === 'expert' ? MOCK_EXPERT_USER : MOCK_FARMER_USER;
         if (isMounted) {
           setUserState(fallbackUser);
           setProfileState(MOCK_PROFILE);
@@ -290,37 +270,47 @@ export const AuthProvider = ({ children }) => {
 
       try {
         const res = await api.get('/auth/me');
-        if (isMounted && res.data?.success) {
+        if (isMounted && res.data?.success && res.data?.user) {
           const freshToken = localStorage.getItem('krishi_token') || activeToken;
-          if (res.data.user) {
-            setUserState(res.data.user);
-            const uid = res.data.user.id || res.data.user._id;
-            fetchSavedFields(uid).catch(() => {});
-          }
+          setUserState(res.data.user);
+          const uid = res.data.user.id || res.data.user._id;
+          fetchSavedFields(uid).catch(() => {});
+
           if (res.data.profile) setProfileState(res.data.profile);
           if (res.data.farm) setFarmState(res.data.farm);
           if (res.data.currentCrop) setCurrentCropState(res.data.currentCrop);
 
           persistSession(
             freshToken,
-            res.data.user || user,
+            res.data.user,
             res.data.profile || profile,
             res.data.farm || farm,
             res.data.currentCrop || currentCrop
           );
         }
       } catch (error) {
-        // PERMANENT LOGIN RULE:
-        // Do NOT automatically log out the farmer on network error or background 401.
-        // The farmer session stays active indefinitely until explicit logout.
-        console.warn('[AuthContext] Background session check note:', error.message);
-        RecoveryManager.logDiagnostic({
-          level: LogLevel.WARNING,
-          module: 'Authentication',
-          errorType: 'SESSION_BACKGROUND_CHECK',
-          message: error.message || 'Background session note',
-          status: 'PRESERVED_OFFLINE',
-        });
+        const status = error.response?.status;
+        // Only invalidate session when backend explicitly rejects credentials (401/403);
+        // keep cached session if offline/network error.
+        if (status === 401 || status === 403) {
+          persistSession(null, null, null, null, null, null);
+          if (isMounted) {
+            setToken(null);
+            setUserState(null);
+            setProfileState(null);
+            setFarmState(null);
+            setCurrentCropState(null);
+          }
+        } else {
+          console.warn('[AuthContext] Offline/background session check note:', error.message);
+          RecoveryManager.logDiagnostic({
+            level: LogLevel.WARNING,
+            module: 'Authentication',
+            errorType: 'SESSION_BACKGROUND_CHECK',
+            message: error.message || 'Background session note',
+            status: 'PRESERVED_OFFLINE',
+          });
+        }
       } finally {
         if (isMounted) setIsLoading(false);
       }
@@ -333,285 +323,146 @@ export const AuthProvider = ({ children }) => {
     };
   }, []);
 
-  const login = async (phone, password, rememberMe = true) => {
-    const cleanPhone = sanitize10DigitPhone(phone);
-    console.log('[AUTH:LOGIN] 1. Login attempt started for phone:', cleanPhone);
-    try {
-      console.log('[AUTH:LOGIN] 2. Sending authentication request to:', api.defaults.baseURL);
-      let res;
-      try {
-        res = await api.post('/auth/login', { phone: cleanPhone, password, rememberMe });
-      } catch (primaryErr) {
-        // If primary backend fails, try candidate backend
-        const isHttps = typeof window !== 'undefined' && window.location.protocol === 'https:';
-        const isPrimaryLocal = (api.defaults.baseURL || '').includes('localhost');
-        const candidateUrl = isPrimaryLocal ? DEFAULT_PRODUCTION_API_URL : (isHttps ? DEFAULT_PRODUCTION_API_URL : 'http://localhost:5000/api');
-        
-        console.warn(`[AUTH:LOGIN] Primary attempt to ${api.defaults.baseURL} failed (${primaryErr.response?.status || primaryErr.code}). Trying candidate: ${candidateUrl}`);
-        try {
-          const candidateAxios = axios.create({ timeout: 12000, headers: { 'Content-Type': 'application/json' } });
-          const altRes = await candidateAxios.post(`${candidateUrl}/auth/login`, { phone: cleanPhone, password, rememberMe });
-          if (altRes.data?.success) {
-            console.log('[AUTH:LOGIN] Candidate backend succeeded! Updating active baseURL to:', candidateUrl);
-            api.defaults.baseURL = candidateUrl;
-            if (typeof window !== 'undefined') {
-              localStorage.setItem('krishi_backend_url', candidateUrl);
-            }
-            res = altRes;
-          } else {
-            throw primaryErr;
-          }
-        } catch (_) {
-          throw primaryErr;
-        }
-      }
+  const clearTransientActiveCaches = () => {
+    setFarmState(null);
+    setCurrentCropState(null);
+    setProfileState(null);
+    localStorage.removeItem('krishi_demo_role');
+    localStorage.removeItem('krishi_active_field');
+    localStorage.removeItem('active_farm_id');
+    localStorage.removeItem('farm_data');
+    localStorage.removeItem('krishi_farm');
+    localStorage.removeItem('krishi_current_crop');
+    localStorage.removeItem('krishi_crop_health_cache');
+    localStorage.removeItem('krishi_dash_cache');
+    localStorage.removeItem('krishi_farm_coords');
+  };
 
-      console.log('[AUTH:LOGIN] 3. Authentication response received:', res.data?.success);
-
-      if (res.data.success) {
-        const newToken = res.data.accessToken || res.data.token;
-        const newRefreshToken = res.data.refreshToken || null;
-        const newUser = res.data.user;
-        const uid = newUser?.id || newUser?._id;
-        console.log('[AUTH:LOGIN] 4. Authentication successful. UID:', uid);
-
-        let restoredProfile = res.data.profile || null;
-        let restoredFarm = res.data.farm || null;
-        let restoredCrop = res.data.currentCrop || null;
-
-        // Clear previous in-memory state and global cached keys first
-        setFarmState(null);
-        setCurrentCropState(null);
-        setProfileState(null);
-        localStorage.removeItem('krishi_demo_role');
-        localStorage.removeItem('krishi_active_field');
-        localStorage.removeItem('active_farm_id');
-        localStorage.removeItem('farm_data');
-        localStorage.removeItem('krishi_farm');
-        localStorage.removeItem('krishi_current_crop');
-        localStorage.removeItem('krishi_crop_health_cache');
-        localStorage.removeItem('krishi_dash_cache');
-        localStorage.removeItem('krishi_farm_coords');
-
-        setToken(newToken);
-        setUserState(newUser);
-        if (restoredProfile) setProfileState(restoredProfile);
-        if (restoredCrop) setCurrentCropState(restoredCrop);
-        saveRegisteredUserLocally(newUser, newToken);
-
-        // Restore user's permanent farms and profile from backend
-        console.log('[AUTH:LOGIN] 5. Restoring permanent farm mapping and profile for UID:', uid);
-        try {
-          const userFields = await fetchSavedFields(uid);
-          if (Array.isArray(userFields) && userFields.length > 0) {
-            const activeId = getActiveFarmId(uid);
-            const targetFarm = (activeId && userFields.find(f => f.id === activeId || f._id === activeId)) || userFields[0];
-            activateFarm(targetFarm.id, uid);
-            restoredFarm = targetFarm;
-            if (targetFarm.crop) {
-              restoredCrop = { name: targetFarm.crop, cropName: targetFarm.crop };
-              setCurrentCropState(restoredCrop);
-            }
-          } else {
-            restoredFarm = null;
-            restoredCrop = null;
-            setCurrentCropState(null);
-          }
-        } catch (err) {
-          console.warn('[AUTH:LOGIN] Field fetch note:', err.message);
-        }
-
-        setFarmState(restoredFarm);
-
-        persistSession(newToken, newUser, restoredProfile, restoredFarm, restoredCrop, newRefreshToken);
-        refreshUser().catch(err => console.warn('[AUTH:LOGIN] Background hydration:', err.message));
-        return { success: true, user: newUser };
-      }
-      return { success: false, message: res.data.message || 'Login failed' };
-    } catch (error) {
-      console.error('[AUTH:LOGIN] ERROR during authentication:', error);
-
-      // Check if user was registered on this device in persistent fallback
-      const localUser = findRegisteredUserLocally(cleanPhone);
-      if (localUser && (error.code === 'ECONNABORTED' || error.message?.includes('Network Error') || !error.response)) {
-        console.log('[AUTH:LOGIN] Offline/Network fallback: Restoring registered local session for:', cleanPhone);
-        const fallbackToken = localUser.token || `krishi_persistent_token_${Date.now()}`;
-        setToken(fallbackToken);
-        setUserState(localUser);
-        persistSession(fallbackToken, localUser, profile, farm, currentCrop);
-        return { success: true, user: localUser };
-      }
-
-      let errMsg = '';
-      const respCode = error.response?.data?.code || error.code || 'UNKNOWN_ERROR';
-      if (error.response?.data?.message) {
-        errMsg = error.response.data.message;
-        if (errMsg.includes('bufferCommands') || errMsg.includes('findOne') || errMsg.includes('initial connection')) {
-          errMsg = 'Unable to log in right now. Please try again in a few moments.';
-        }
-      } else if (error.code === 'ECONNABORTED' || error.message?.includes('timeout')) {
+  const formatAuthError = (error, defaultMsg) => {
+    const respCode = error.response?.data?.code || error.code || 'UNKNOWN_ERROR';
+    let errMsg = error.response?.data?.message || '';
+    if (errMsg && (errMsg.includes('bufferCommands') || errMsg.includes('findOne') || errMsg.includes('initial connection'))) {
+      errMsg = defaultMsg;
+    } else if (!errMsg) {
+      if (error.code === 'ECONNABORTED' || error.message?.includes('timeout')) {
         errMsg = 'Server response timed out. The server may be waking up, please try again.';
       } else if (error.message?.includes('Network Error') || !error.response) {
-        errMsg = 'Network error. Please check your internet connection.';
+        errMsg = 'Network error. Please check your internet connection and backend availability.';
       } else {
-        errMsg = 'Phone number or password is incorrect.';
+        errMsg = defaultMsg;
       }
-      return {
-        success: false,
-        code: respCode,
-        message: errMsg,
-      };
+    }
+    return { success: false, code: respCode, message: errMsg };
+  };
+
+  const applyAuthenticatedSession = async (data) => {
+    const newToken = data.accessToken || data.token;
+    const newRefreshToken = data.refreshToken || null;
+    const newUser = data.user;
+    const uid = newUser?.id || newUser?._id;
+
+    clearTransientActiveCaches();
+
+    let restoredProfile = data.profile || null;
+    let restoredFarm = data.farm || null;
+    let restoredCrop = data.currentCrop || null;
+
+    setToken(newToken);
+    setUserState(newUser);
+    if (restoredProfile) setProfileState(restoredProfile);
+    if (restoredCrop) setCurrentCropState(restoredCrop);
+
+    if (newUser?.role === 'farmer') {
+      try {
+        const userFields = await fetchSavedFields(uid);
+        if (Array.isArray(userFields) && userFields.length > 0) {
+          const activeId = getActiveFarmId(uid);
+          const targetFarm = (activeId && userFields.find(f => f.id === activeId || f._id === activeId)) || userFields[0];
+          activateFarm(targetFarm.id || targetFarm._id, uid);
+          restoredFarm = targetFarm;
+          if (targetFarm.crop) {
+            restoredCrop = { name: targetFarm.crop, cropName: targetFarm.crop };
+            setCurrentCropState(restoredCrop);
+          }
+        }
+      } catch (err) {
+        console.warn('[AuthContext] Field restore note:', err.message);
+      }
+    }
+
+    setFarmState(restoredFarm);
+    persistSession(newToken, newUser, restoredProfile, restoredFarm, restoredCrop, newRefreshToken);
+    refreshUser().catch(() => {});
+    return newUser;
+  };
+
+  const login = async (phone, password, rememberMe = true) => {
+    const cleanPhone = sanitize10DigitPhone(phone);
+    try {
+      const res = await api.post('/auth/login', { phone: cleanPhone, password, rememberMe });
+      if (res.data?.success && res.data?.user) {
+        const newUser = await applyAuthenticatedSession(res.data);
+        return { success: true, user: newUser };
+      }
+      return { success: false, code: res.data?.code, message: res.data?.message || 'Login failed.' };
+    } catch (error) {
+      return formatAuthError(error, 'Invalid mobile number or password.');
+    }
+  };
+
+  const adminLogin = async (phone, password) => {
+    const cleanPhone = sanitize10DigitPhone(phone);
+    try {
+      const res = await api.post('/auth/admin/login', { phone: cleanPhone, password });
+      if (res.data?.success && res.data?.user?.role === 'admin') {
+        const newUser = await applyAuthenticatedSession(res.data);
+        return { success: true, user: newUser };
+      }
+      return { success: false, code: res.data?.code, message: res.data?.message || 'Administrator authentication failed.' };
+    } catch (error) {
+      return formatAuthError(error, 'Invalid administrator credentials.');
     }
   };
 
   const register = async (formData) => {
     const cleanPhone = sanitize10DigitPhone(formData?.phone);
-    console.log('[AUTH:REGISTER] 1. Registration started for:', formData?.name, cleanPhone);
-    const regPayload = { ...formData, phone: cleanPhone };
+    // Force role to farmer on client as well (server also enforces this)
+    const { role: _ignoredRole, ...safeFields } = formData || {};
+    const regPayload = { ...safeFields, phone: cleanPhone, role: 'farmer' };
 
     try {
-      console.log('[AUTH:REGISTER] 2. Sending registration request to backend:', api.defaults.baseURL);
-      let res;
-      try {
-        res = await api.post('/auth/register', regPayload);
-      } catch (primaryErr) {
-        const isHttps = typeof window !== 'undefined' && window.location.protocol === 'https:';
-        const isPrimaryLocal = (api.defaults.baseURL || '').includes('localhost');
-        const altUrl = isPrimaryLocal ? DEFAULT_PRODUCTION_API_URL : (isHttps ? DEFAULT_PRODUCTION_API_URL : 'http://localhost:5000/api');
-        try {
-          const candidateAxios = axios.create({ timeout: 12000, headers: { 'Content-Type': 'application/json' } });
-          const altRes = await candidateAxios.post(`${altUrl}/auth/register`, regPayload);
-          if (altRes.data?.success) {
-            api.defaults.baseURL = altUrl;
-            if (typeof window !== 'undefined') {
-              localStorage.setItem('krishi_backend_url', altUrl);
-            }
-            res = altRes;
-          } else {
-            throw primaryErr;
-          }
-        } catch (_) {
-          throw primaryErr;
-        }
-      }
-
-      console.log('[AUTH:REGISTER] 3. Registration response received:', res.data?.success);
-
-      if (res.data.success) {
-        const newToken = res.data.accessToken || res.data.token;
-        const newRefreshToken = res.data.refreshToken || null;
-        const newUser = res.data.user;
-        const uid = newUser?.id || newUser?._id;
-        console.log('[AUTH:REGISTER] 4. Account created successfully. UID:', uid);
-
-        // Fresh clean state for new registrant - explicitly clear any previous caches
-        setFarmState(null);
-        setCurrentCropState(null);
-        setProfileState(null);
-        localStorage.removeItem('krishi_demo_role');
-        localStorage.removeItem('krishi_active_field');
-        localStorage.removeItem('active_farm_id');
-        localStorage.removeItem('farm_data');
-        localStorage.removeItem('krishi_farm');
-        localStorage.removeItem('krishi_current_crop');
-        localStorage.removeItem('krishi_crop_health_cache');
-        localStorage.removeItem('krishi_dash_cache');
-        localStorage.removeItem('krishi_farm_coords');
-
-        setToken(newToken);
-        setUserState(newUser);
-        let restoredProfile = res.data.profile || null;
-        let restoredFarm = null;
-        let restoredCrop = null;
-        if (restoredProfile) setProfileState(restoredProfile);
-        saveRegisteredUserLocally(newUser, newToken);
-
-        // Background mirror to alternate server if reachable so account exists everywhere
-        const isHttps = typeof window !== 'undefined' && window.location.protocol === 'https:';
-        const isPrimaryLocal = (api.defaults.baseURL || '').includes('localhost');
-        const altUrl = isPrimaryLocal ? DEFAULT_PRODUCTION_API_URL : (isHttps ? DEFAULT_PRODUCTION_API_URL : 'http://localhost:5000/api');
-        axios.post(`${altUrl}/auth/register`, regPayload, { timeout: 8000 }).catch(() => {});
-
-        try {
-          const userFields = await fetchSavedFields(uid);
-          if (Array.isArray(userFields) && userFields.length > 0) {
-            const targetFarm = userFields[0];
-            activateFarm(targetFarm.id, uid);
-            restoredFarm = targetFarm;
-            if (targetFarm.crop) {
-              restoredCrop = { name: targetFarm.crop, cropName: targetFarm.crop };
-              setCurrentCropState(restoredCrop);
-            }
-          } else {
-            restoredFarm = null;
-            restoredCrop = null;
-            setCurrentCropState(null);
-          }
-        } catch (err) {
-          console.warn('[AUTH:REGISTER] Field fetch note:', err.message);
-        }
-
-        setFarmState(restoredFarm);
-        setCurrentCropState(restoredCrop);
-
-        persistSession(newToken, newUser, restoredProfile, restoredFarm, restoredCrop, newRefreshToken);
-        refreshUser().catch(err => console.warn('[AUTH:REGISTER] Background hydration:', err.message));
+      const res = await api.post('/auth/register', regPayload);
+      if (res.data?.success && res.data?.user) {
+        const newUser = await applyAuthenticatedSession(res.data);
         return { success: true, user: newUser };
       }
-      return { success: false, message: res.data.message || 'Registration failed' };
+      return { success: false, code: res.data?.code, message: res.data?.message || 'Registration failed.' };
     } catch (error) {
-      console.error('[AUTH:REGISTER] ERROR during registration:', error);
-      let errMsg = '';
-      const respCode = error.response?.data?.code || error.code || 'UNKNOWN_ERROR';
-      if (error.response?.data?.message) {
-        errMsg = error.response.data.message;
-        if (errMsg.includes('bufferCommands') || errMsg.includes('findOne') || errMsg.includes('initial connection')) {
-          errMsg = 'Unable to create your account right now. Please try again.';
-        }
-      } else if (error.code === 'ECONNABORTED' || error.message?.includes('timeout')) {
-        errMsg = 'Server response timed out. The server may be waking up, please try again.';
-      } else if (error.message?.includes('Network Error') || !error.response) {
-        errMsg = 'Network error. Please check your internet connection.';
-      } else {
-        errMsg = error.message || 'Registration failed. Please try again.';
-      }
-      return {
-        success: false,
-        code: respCode,
-        message: errMsg,
-      };
+      return formatAuthError(error, 'Unable to create your account right now. Please try again.');
     }
   };
 
   const demoLogin = async (role = 'farmer') => {
-    // 1. Instant local session hydration for 0ms lag
-    let demoUser = MOCK_FARMER_USER;
-    if (role === 'expert') demoUser = MOCK_EXPERT_USER;
-    if (role === 'admin') demoUser = MOCK_ADMIN_USER;
+    if (role === 'admin') {
+      return {
+        success: false,
+        code: 'ADMIN_DEMO_DISABLED',
+        message: 'Administrator demo login is disabled. Use the Administrator Portal.',
+      };
+    }
 
-    const demoToken = `krishi_demo_jwt_token_${role}_2026`;
-    localStorage.setItem('krishi_demo_role', role);
-
-    setToken(demoToken);
-    setUserState(demoUser);
-    setProfileState(MOCK_PROFILE);
-    setFarmState(MOCK_FARM);
-    setCurrentCropState(MOCK_CURRENT_CROP);
-    setIsLoading(false);
-
-    persistSession(demoToken, demoUser, MOCK_PROFILE, MOCK_FARM, MOCK_CURRENT_CROP);
-
-    // 2. Asynchronously notify backend without blocking UI navigation
+    const effectiveRole = role === 'expert' ? 'expert' : 'farmer';
     try {
-      api.post('/auth/demo-login', { role }).then((res) => {
-        if (res.data?.success && res.data.user) {
-          setUserState(res.data.user);
-          persistSession(demoToken, res.data.user, MOCK_PROFILE, MOCK_FARM, MOCK_CURRENT_CROP);
-        }
-      }).catch(() => {});
-    } catch (_) {}
-
-    return { success: true, user: demoUser };
+      const res = await api.post('/auth/demo-login', { role: effectiveRole });
+      if (res.data?.success && res.data?.user) {
+        localStorage.setItem('krishi_demo_role', effectiveRole);
+        const newUser = await applyAuthenticatedSession(res.data);
+        return { success: true, user: newUser };
+      }
+      return { success: false, message: res.data?.message || 'Demo login failed.' };
+    } catch (error) {
+      return formatAuthError(error, 'Demo login unavailable.');
+    }
   };
 
   /**
@@ -701,6 +552,7 @@ export const AuthProvider = ({ children }) => {
         isLoading,
         isAuthenticated: !!token && !!user,
         login,
+        adminLogin,
         register,
         demoLogin,
         logout,

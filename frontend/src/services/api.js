@@ -2,7 +2,6 @@ import axios from 'axios';
 import {
   MOCK_FARMER_USER,
   MOCK_EXPERT_USER,
-  MOCK_ADMIN_USER,
   MOCK_PROFILE,
   MOCK_FARM,
   MOCK_CURRENT_CROP,
@@ -15,7 +14,6 @@ import {
   MOCK_ACTION_PLANS,
   MOCK_ALERTS,
   MOCK_EXPERT_CASES,
-  MOCK_ADMIN_STATS,
   MOCK_FARMER_INSIGHTS,
   MOCK_PREDEFINED_QUERIES,
   calculateMockFertilizer,
@@ -110,12 +108,24 @@ export const normalizePhone = to10DigitPhone;
 
 export const resolveApiBaseUrl = () => {
   if (typeof window !== 'undefined') {
+    const isProductionWeb =
+      window.location &&
+      (window.location.protocol === 'https:' ||
+        window.location.hostname.includes('github.io') ||
+        window.location.hostname.includes('vercel.app')) &&
+      !isNativeApp();
+
     const custom = localStorage.getItem('krishi_backend_url');
     if (custom && custom.trim()) {
-      return normalizeBackendApiUrl(custom.trim());
+      const normalizedCustom = normalizeBackendApiUrl(custom.trim());
+      if (!isProductionWeb || normalizedCustom.startsWith('https://')) {
+        return normalizedCustom;
+      }
+      // Clear stale localhost/http override on HTTPS production sites
+      localStorage.removeItem('krishi_backend_url');
     }
-    // Automatically use Cloud Production Backend on HTTPS domains and GitHub Pages
-    if (window.location && (window.location.protocol === 'https:' || window.location.hostname.includes('github.io') || window.location.hostname.includes('vercel.app')) && !isNativeApp()) {
+
+    if (isProductionWeb) {
       return DEFAULT_PRODUCTION_API_URL;
     }
   }
@@ -210,12 +220,10 @@ function handleFallbackResponse(url, method = 'get', data = null) {
   const cleanUrl = (url || '').replace(/^https?:\/\/[^/]+/, '').replace(/^\/api/, '');
   const methodLower = (method || 'get').toLowerCase();
 
-  // Auth endpoints: DEMO LOGIN ONLY
+  // Auth endpoints: DEMO LOGIN ONLY (farmer/expert; admin never allowed via demo)
   if (cleanUrl.startsWith('/auth/demo-login')) {
-    const role = data?.role || 'farmer';
-    let user = MOCK_FARMER_USER;
-    if (role === 'expert') user = MOCK_EXPERT_USER;
-    if (role === 'admin') user = MOCK_ADMIN_USER;
+    const role = data?.role === 'expert' ? 'expert' : 'farmer';
+    const user = role === 'expert' ? MOCK_EXPERT_USER : MOCK_FARMER_USER;
     const token = `krishi_demo_jwt_token_${role}_2026`;
     localStorage.setItem('krishi_token', token);
     localStorage.setItem('krishi_demo_role', role);
@@ -228,10 +236,8 @@ function handleFallbackResponse(url, method = 'get', data = null) {
 
   if (cleanUrl.startsWith('/auth/me')) {
     const isDemoRole = localStorage.getItem('krishi_demo_role');
-    if (isDemoRole) {
-      let user = MOCK_FARMER_USER;
-      if (isDemoRole === 'expert') user = MOCK_EXPERT_USER;
-      if (isDemoRole === 'admin') user = MOCK_ADMIN_USER;
+    if (isDemoRole && isDemoRole !== 'admin') {
+      const user = isDemoRole === 'expert' ? MOCK_EXPERT_USER : MOCK_FARMER_USER;
       return {
         success: true,
         user,
@@ -279,10 +285,8 @@ function handleFallbackResponse(url, method = 'get', data = null) {
 
   if (cleanUrl.startsWith('/auth/refresh')) {
     const isDemoRole = localStorage.getItem('krishi_demo_role');
-    if (isDemoRole) {
-      let user = MOCK_FARMER_USER;
-      if (isDemoRole === 'expert') user = MOCK_EXPERT_USER;
-      if (isDemoRole === 'admin') user = MOCK_ADMIN_USER;
+    if (isDemoRole && isDemoRole !== 'admin') {
+      const user = isDemoRole === 'expert' ? MOCK_EXPERT_USER : MOCK_FARMER_USER;
       const demoToken = `krishi_demo_jwt_token_${isDemoRole}_2026`;
       return {
         success: true,
@@ -293,21 +297,10 @@ function handleFallbackResponse(url, method = 'get', data = null) {
       };
     }
 
-    const fasalSession = safeParseStorage('fasal_user_session');
-    if (fasalSession && fasalSession.user) {
-      return {
-        success: true,
-        accessToken: fasalSession.token || `krishi_offline_token_${Date.now()}`,
-        token: fasalSession.token || `krishi_offline_token_${Date.now()}`,
-        refreshToken: fasalSession.refreshToken || `fasal_offline_refresh_${Date.now()}`,
-        user: fasalSession.user,
-      };
-    }
-
     return {
       success: false,
       code: 'REFRESH_TOKEN_INVALID',
-      message: 'No active session found for refresh.',
+      message: 'Session refresh requires active backend connection.',
     };
   }
 
@@ -519,7 +512,7 @@ function handleFallbackResponse(url, method = 'get', data = null) {
   }
 
   // AI Advisor
-  if (cleanUrl.startsWith('/recommendations/predefined-queries')) {
+  if (cleanUrl.startsWith('/recommendations/predefined-queries') || cleanUrl.startsWith('/ai/predefined-queries')) {
     return {
       success: true,
       data: MOCK_PREDEFINED_QUERIES,
@@ -543,18 +536,11 @@ function handleFallbackResponse(url, method = 'get', data = null) {
     };
   }
 
-  // Admin
-  if (cleanUrl.startsWith('/admin/stats')) {
+  // Admin routes must never return fake fallback data
+  if (cleanUrl.startsWith('/admin')) {
     return {
-      success: true,
-      data: MOCK_ADMIN_STATS,
-    };
-  }
-
-  if (cleanUrl.startsWith('/admin/users')) {
-    return {
-      success: true,
-      users: [MOCK_FARMER_USER, MOCK_EXPERT_USER, MOCK_ADMIN_USER],
+      success: false,
+      message: 'Admin endpoint requires verified live backend authorization.',
     };
   }
 
@@ -1445,9 +1431,16 @@ api.interceptors.response.use(
       recoveryResult: { url, status, baseURL: originalRequest?.baseURL },
     });
 
-    // 0. Automatic failover from unreachable local backend (port 5000) to live Cloud Production API
+    const isStrictAuthOrAdmin =
+      url.includes('/auth/login') ||
+      url.includes('/auth/register') ||
+      url.includes('/auth/admin') ||
+      url.includes('/auth/forgot-password') ||
+      url.includes('/admin');
+
+    // 0. Automatic failover ONLY for non-auth, non-admin GET routes when local dev server is absent
     const isNetworkOrTimeout = !error.response || error.code === 'ECONNABORTED' || error.message?.includes('Network Error');
-    if (isNetworkOrTimeout && originalRequest && !originalRequest._retriedOnCloud) {
+    if (!isStrictAuthOrAdmin && isNetworkOrTimeout && originalRequest && !originalRequest._retriedOnCloud) {
       const currentBase = originalRequest.baseURL || api.defaults.baseURL || '';
       if (currentBase.includes('localhost:5000') || currentBase.includes('127.0.0.1:5000')) {
         originalRequest._retriedOnCloud = true;
@@ -1468,6 +1461,7 @@ api.interceptors.response.use(
 
     // Auth endpoints: pass backend response directly to form (never trigger refresh loops)
     const isAuthRoute = url.includes('/auth/login') ||
+                        url.includes('/auth/admin') ||
                         url.includes('/auth/register') ||
                         url.includes('/auth/refresh') ||
                         url.includes('/auth/logout') ||
@@ -1556,8 +1550,21 @@ api.interceptors.response.use(
       }
     }
 
-    // If server is cold-starting, unavailable (Network Error, 404, 500, 502, 503),
-    // intercept and return realistic demo data
+    // CRITICAL SECURITY FIX: Never mask real Auth, Admin, or 4xx errors with fake 200 OK fallback responses!
+    if (
+      url.includes('/auth/login') ||
+      url.includes('/auth/register') ||
+      url.includes('/auth/admin') ||
+      url.includes('/auth/refresh') ||
+      url.includes('/auth/forgot-password') ||
+      url.includes('/admin') ||
+      (status && status >= 400 && status < 500)
+    ) {
+      return Promise.reject(error);
+    }
+
+    // If server is cold-starting, unavailable (Network Error, 500, 502, 503) on read-safe non-auth routes,
+    // intercept and return resilient agricultural data
     const method = error.config?.method || 'get';
     let requestData = null;
     try {
