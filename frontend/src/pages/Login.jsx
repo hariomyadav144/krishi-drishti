@@ -125,6 +125,14 @@ export default function Login({ onNavigateRegister, onNavigateAdmin }) {
     }
   };
 
+  const openAdminPortal = () => {
+    if (typeof onNavigateAdmin === 'function') {
+      onNavigateAdmin();
+    } else {
+      window.location.hash = '#/admin-login';
+    }
+  };
+
   const handleDemo = async (role) => {
     setError('');
     setErrorCode('');
@@ -289,6 +297,25 @@ export default function Login({ onNavigateRegister, onNavigateAdmin }) {
       {/* Top Grid: Authentication Card + Prominent "Scan to Visit Fasal Drishti" Card */}
       <div className="mt-6 mx-auto w-full max-w-5xl grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
         <div className="lg:col-span-7 bg-white text-slate-900 py-6 px-6 shadow-2xl rounded-3xl sm:px-8 border border-white/10 flex flex-col justify-between">
+          <div className="flex items-center justify-between gap-3 pb-4 mb-4 border-b border-slate-100">
+            <div>
+              <h2 className="text-sm sm:text-base font-extrabold text-slate-900">
+                {lang === 'hi' ? 'किसान लॉग इन' : 'Farmer Sign In'}
+              </h2>
+              <p className="text-[11px] text-slate-500">
+                {lang === 'hi' ? 'अपने मोबाइल नंबर से लॉग इन करें' : 'Access your farm dashboard'}
+              </p>
+            </div>
+            <button
+              type="button"
+              id="login-header-admin-btn"
+              onClick={openAdminPortal}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-purple-50 hover:bg-purple-100 border border-purple-200 text-purple-900 text-xs font-extrabold transition shadow-xs active:scale-95 shrink-0"
+            >
+              <ShieldCheck className="w-4 h-4 text-purple-700" />
+              <span>Admin Portal</span>
+            </button>
+          </div>
           
           {error && (
             <div 
@@ -437,7 +464,7 @@ export default function Login({ onNavigateRegister, onNavigateAdmin }) {
                 </div>
               </div>
 
-              <div className="mt-5 text-center space-y-2">
+              <div className="mt-5 text-center space-y-3">
                 <p className="text-xs text-slate-600">
                   {t('auth.dontHaveAccount', "Don't have an account?")}{' '}
                   <button
@@ -449,22 +476,18 @@ export default function Login({ onNavigateRegister, onNavigateAdmin }) {
                     {t('auth.registerLink', 'Register')}
                   </button>
                 </p>
-                <p className="text-[11px] text-slate-400">
+                <div className="pt-2 border-t border-slate-100">
                   <button
                     type="button"
                     id="login-to-admin-btn"
-                    onClick={() => {
-                      if (typeof onNavigateAdmin === 'function') {
-                        onNavigateAdmin();
-                      } else {
-                        window.location.hash = '#/admin-login';
-                      }
-                    }}
-                    className="font-semibold text-slate-500 hover:text-purple-700 underline"
+                    onClick={openAdminPortal}
+                    className="w-full py-2.5 px-4 rounded-xl bg-slate-900 hover:bg-purple-950 text-white text-xs font-bold transition flex items-center justify-center gap-2 shadow-sm active:scale-98"
                   >
-                    Administrator Portal →
+                    <ShieldCheck className="w-4 h-4 text-purple-300" />
+                    <span>Admin Portal</span>
+                    <ArrowRight className="w-3.5 h-3.5 text-purple-300" />
                   </button>
-                </p>
+                </div>
               </div>
             </>
           )}
