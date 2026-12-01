@@ -508,6 +508,134 @@ const login = async (req, res) => {
   }
 };
 
+// Ensure env-configured admin account (ADMIN_PHONE + ADMIN_PASSWORD) exists cleanly without touching farmer accounts
+async function syncConfiguredAdminAccount() {
+  const rawPhone = process.env.ADMIN_PHONE;
+  const rawPassword = process.env.ADMIN_PASSWORD;
+  if (!rawPhone || !rawPassword) return { configured: false, synced: false };
+
+  const parsedPhone = normalizePhone(rawPhone);
+  if (!parsedPhone.isValid) {
+    console.warn('[Auth] ADMIN_PHONE env variable is invalid; expected 10-digit mobile number.');
+    return { configured: false, synced: false };
+  }
+
+  const { cleanPhone, e164Phone } = parsedPhone;
+  const variants = getPhoneLookupVariants(cleanPhone);
+  const adminName = process.env.ADMIN_NAME || 'Fasal Drishti Administrator';
+  let adminEmail = process.env.ADMIN_EMAIL ? String(process.env.ADMIN_EMAIL).trim().toLowerCase() : '';
+  if (adminEmail && persistentStore.getUserByEmail(adminEmail)) {
+    const emailOwner = persistentStore.getUserByEmail(adminEmail);
+    if ((emailOwner.cleanPhone || to10DigitPhone(emailOwner.phone)) !== cleanPhone) {
+      adminEmail = `admin.${cleanPhone}@fasaldrishti.in`;
+    }
+  }
+
+  let mongoUser = null;
+  if (isDbConnected()) {
+    mongoUser = await User.findOne({
+      $or: [{ cleanPhone }, { phone: { $in: variants } }, { e164Phone }],
+    });
+    if (mongoUser && mongoUser.role !== 'admin') {
+      console.warn('[Auth] ADMIN_PHONE matches an existing non-admin account; skipping elevation.');
+      return { configured: true, synced: false, reason: 'ROLE_CONFLICT' };
+    }
+  }
+
+  const storeUser = persistentStore.getUserByPhone(cleanPhone);
+  if (storeUser && storeUser.role !== 'admin') {
+    console.warn('[Auth] ADMIN_PHONE matches an existing non-admin store account; skipping elevation.');
+    return { configured: true, synced: false, reason: 'ROLE_CONFLICT' };
+  }
+
+  const existing = mongoUser || storeUser;
+  const passwordStr = String(rawPassword);
+
+  if (!existing) {
+    const hashedPassword = await bcrypt.hash(passwordStr, 10);
+    if (isDbConnected()) {
+      mongoUser = await User.create({
+        name: adminName,
+        phone: cleanPhone,
+        cleanPhone,
+        e164Phone,
+        email: adminEmail,
+        password: hashedPassword,
+        role: 'admin',
+        isOnboarded: true,
+        accountStatus: 'active',
+        isDemo: false,
+      });
+    }
+    persistentStore.registerUser({
+      _id: mongoUser?._id?.toString(),
+      id: mongoUser?._id?.toString(),
+      name: adminName,
+      phone: cleanPhone,
+      email: adminEmail,
+      password: hashedPassword,
+      role: 'admin',
+      allowAdminRole: true,
+      isDemo: false,
+    });
+    return { configured: true, synced: true, created: true };
+  }
+
+  // Synchronize configured admin password/status cleanly if changed in env
+  const passwordMatches = existing.password && (await bcrypt.compare(passwordStr, existing.password));
+  const needsUpdate = !passwordMatches || existing.accountStatus !== 'active' || existing.isDemo;
+
+  if (needsUpdate) {
+    const hashedPassword = passwordMatches ? existing.password : await bcrypt.hash(passwordStr, 10);
+    if (isDbConnected() && mongoUser) {
+      mongoUser.password = hashedPassword;
+      mongoUser.accountStatus = 'active';
+      mongoUser.isDemo = false;
+      mongoUser.cleanPhone = cleanPhone;
+      mongoUser.e164Phone = e164Phone;
+      await mongoUser.save();
+    }
+    if (storeUser) {
+      persistentStore.updateUser(storeUser._id || storeUser.id, {
+        password: hashedPassword,
+        accountStatus: 'active',
+        isDemo: false,
+        cleanPhone,
+        e164Phone,
+      });
+    }
+  }
+
+  if (isDbConnected() && !mongoUser && storeUser) {
+    mongoUser = await User.create({
+      name: storeUser.name || adminName,
+      phone: cleanPhone,
+      cleanPhone,
+      e164Phone,
+      email: storeUser.email || adminEmail,
+      password: await bcrypt.hash(passwordStr, 10),
+      role: 'admin',
+      isOnboarded: true,
+      accountStatus: 'active',
+      isDemo: false,
+    });
+  } else if (!storeUser && mongoUser) {
+    persistentStore.registerUser({
+      _id: mongoUser._id.toString(),
+      id: mongoUser._id.toString(),
+      name: mongoUser.name || adminName,
+      phone: cleanPhone,
+      email: mongoUser.email || adminEmail,
+      password: mongoUser.password,
+      role: 'admin',
+      allowAdminRole: true,
+      isDemo: false,
+    });
+  }
+
+  return { configured: true, synced: true, created: false };
+}
+
 // @desc Dedicated Admin Login endpoint (server-side role verification + audit logging)
 // @route POST /api/auth/admin/login
 const adminLogin = async (req, res) => {
@@ -529,47 +657,22 @@ const adminLogin = async (req, res) => {
         message: parsedPhone.error || 'Please enter a valid 10-digit administrator mobile number.',
       });
     }
-    const { cleanPhone, e164Phone } = parsedPhone;
+    const { cleanPhone } = parsedPhone;
 
-    // Optional env-configured production admin bootstrap
+    await syncConfiguredAdminAccount();
     const envAdminPhone = process.env.ADMIN_PHONE ? normalizePhone(process.env.ADMIN_PHONE).cleanPhone : null;
-    const envAdminPassword = process.env.ADMIN_PASSWORD || '';
-    if (envAdminPhone && envAdminPassword && cleanPhone === envAdminPhone) {
-      const existingEnvAdmin = (await findUserByPhoneAcrossStores(cleanPhone)).user;
-      if (!existingEnvAdmin) {
-        const hashedPassword = await bcrypt.hash(envAdminPassword, 10);
-        let mongoAdmin = null;
-        if (isDbConnected()) {
-          mongoAdmin = await User.create({
-            name: process.env.ADMIN_NAME || 'Fasal Drishti Administrator',
-            phone: cleanPhone,
-            cleanPhone,
-            e164Phone,
-            email: process.env.ADMIN_EMAIL || 'admin@fasaldrishti.in',
-            password: hashedPassword,
-            role: 'admin',
-            isOnboarded: true,
-            accountStatus: 'active',
-            isDemo: false,
-          });
-        }
-        persistentStore.registerUser({
-          _id: mongoAdmin?._id?.toString(),
-          id: mongoAdmin?._id?.toString(),
-          name: process.env.ADMIN_NAME || 'Fasal Drishti Administrator',
-          phone: cleanPhone,
-          email: process.env.ADMIN_EMAIL || 'admin@fasaldrishti.in',
-          password: hashedPassword,
-          role: 'admin',
-          allowAdminRole: true,
-          isDemo: false,
-        });
-      }
-    }
 
     const { user } = await findUserByPhoneAcrossStores(cleanPhone);
 
-    if (!user || user.role !== 'admin') {
+    // Block legacy demo admin accounts when custom ADMIN_PHONE is configured or in production
+    const isConflictingDemoAdmin = Boolean(
+      user &&
+      user.role === 'admin' &&
+      user.isDemo &&
+      ((envAdminPhone && cleanPhone !== envAdminPhone) || (IS_PRODUCTION && !envAdminPhone))
+    );
+
+    if (!user || user.role !== 'admin' || isConflictingDemoAdmin) {
       await logLoginEvent(req, {
         userId: user ? (user._id || user.id) : null,
         userName: user ? user.name : '',
@@ -577,7 +680,9 @@ const adminLogin = async (req, res) => {
         role: user ? user.role : 'unknown',
         eventType: 'admin_login_failed',
         sessionStatus: 'blocked',
-        failureReason: user ? 'Non-admin role attempted admin login' : 'Admin account not found',
+        failureReason: isConflictingDemoAdmin
+          ? 'Conflicting demo admin account disabled in production'
+          : (user ? 'Non-admin role attempted admin login' : 'Admin account not found'),
       });
       return res.status(403).json({
         success: false,
@@ -1147,4 +1252,5 @@ module.exports = {
   forgotPasswordReset,
   generateAccessToken,
   generateRefreshToken,
+  syncConfiguredAdminAccount,
 };

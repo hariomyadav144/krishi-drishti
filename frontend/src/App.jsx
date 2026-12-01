@@ -96,6 +96,12 @@ function MainApp() {
     window.scrollTo({ top: 0, behavior: 'instant' });
   }, [activeTab]);
 
+  useEffect(() => {
+    if (!isLoading && !isAuthenticated && activeTab === 'admin') {
+      setActiveTab('home');
+    }
+  }, [isLoading, isAuthenticated, activeTab, setActiveTab]);
+
   const [loadDelayWarning, setLoadDelayWarning] = useState(false);
   useEffect(() => {
     let timer;

@@ -228,12 +228,42 @@ async function runTests() {
       assert(aPortal.status === 403, `Farmer attempting /auth/admin/login must return 403, got ${aPortal.status}`);
     });
 
-    await check('10. Authorized Admin login, RBAC dashboard data, privacy stripping, suspend toggle & audit logs', async () => {
-      const admLogin = await requestJson(baseUrl, 'POST', '/api/auth/admin/login', {
+    await check('10. Authorized Admin login (configured ADMIN_PHONE/ADMIN_PASSWORD), legacy demo admin blocked, RBAC data, suspend toggle & audit logs', async () => {
+      const testAdminPhone = process.env.ADMIN_PHONE || '6999990001';
+      const testAdminPass = process.env.ADMIN_PASSWORD || 'TestAdminEnv#2026!';
+      process.env.ADMIN_PHONE = testAdminPhone;
+      process.env.ADMIN_PASSWORD = testAdminPass;
+
+      const oldDemoAdmin = await requestJson(baseUrl, 'POST', '/api/auth/admin/login', {
         body: { phone: '9876599999', password: process.env.ADMIN_BOOTSTRAP_PASSWORD },
       });
+      assert(oldDemoAdmin.status === 403, `Conflicting old demo admin must be blocked when ADMIN_PHONE is configured, got ${oldDemoAdmin.status}`);
+
+      const admLogin = await requestJson(baseUrl, 'POST', '/api/auth/admin/login', {
+        body: { phone: testAdminPhone, password: testAdminPass },
+      });
       assert(admLogin.status === 200 && admLogin.data.user.role === 'admin', `Admin login failed: ${JSON.stringify(admLogin.data)}`);
-      const adminToken = admLogin.data.accessToken;
+      let adminToken = admLogin.data.accessToken;
+      let adminRefresh = admLogin.data.refreshToken;
+
+      const admRefreshRes = await requestJson(baseUrl, 'POST', '/api/auth/refresh', {
+        body: { refreshToken: adminRefresh },
+      });
+      assert(admRefreshRes.status === 200 && admRefreshRes.data.user.role === 'admin', 'Admin session refresh must succeed');
+      adminToken = admRefreshRes.data.accessToken;
+      adminRefresh = admRefreshRes.data.refreshToken;
+
+      const admLogout = await requestJson(baseUrl, 'POST', '/api/auth/logout', {
+        token: adminToken,
+        body: { refreshToken: adminRefresh },
+      });
+      assert(admLogout.status === 200, 'Admin logout must succeed');
+
+      const admRelogin = await requestJson(baseUrl, 'POST', '/api/auth/admin/login', {
+        body: { phone: testAdminPhone, password: testAdminPass },
+      });
+      assert(admRelogin.status === 200 && admRelogin.data.user.role === 'admin', 'Admin re-login after logout must succeed');
+      adminToken = admRelogin.data.accessToken;
 
       const usersRes = await requestJson(baseUrl, 'GET', '/api/admin/users', { token: adminToken });
       assert(usersRes.status === 200 && Array.isArray(usersRes.data.data), 'Admin GET /users failed');

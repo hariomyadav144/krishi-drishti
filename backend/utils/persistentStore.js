@@ -218,7 +218,7 @@ function migrateExistingUsersInPlace() {
       mutated = true;
     }
     if (copy.isDemo && !copy.password) {
-      // Ensure demo users also have a real bcrypt hash rather than empty password strings
+      // Non-admin demo accounts use standard demo password; demo admin only seeded in non-production without ADMIN_PHONE
       const demoDefaultPwd = copy.role === 'admin'
         ? (process.env.ADMIN_BOOTSTRAP_PASSWORD || 'FasalAdmin@2026!')
         : 'password123';
@@ -252,8 +252,10 @@ function loadDatabase() {
           loginActivities: parsed.loginActivities || [],
           adminAuditLogs: parsed.adminAuditLogs || [],
         };
-        // Ensure default demo users always exist if missing
+        // Ensure default demo farmer/expert users exist if missing; omit demo admin in production or when ADMIN_PHONE is configured
+        const omitDemoAdmin = process.env.NODE_ENV === 'production' || Boolean(process.env.ADMIN_PHONE);
         DEFAULT_DEMO_USERS.forEach(demo => {
+          if (demo.role === 'admin' && omitDemoAdmin) return;
           if (!dbState.users.some(u => (u.cleanPhone || to10DigitPhone(u.phone)) === demo.phone)) {
             dbState.users.unshift({ ...demo });
           }

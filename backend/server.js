@@ -136,20 +136,22 @@ app.use('/app', appVersionRoutes);
 // Health check endpoints (supports both /health and /api/health)
 const healthHandler = (req, res) => {
   const mongoose = require('mongoose');
-  const mongoConnected = Boolean(mongoose.connection && mongoose.connection.readyState === 1);
-  const isGeminiConfigured = Boolean(getApiKey());
-  res.status(200).json({
-    status: 'ok',
-    success: true,
-    mongoConnected,
-    databaseMode: mongoConnected ? 'mongodb' : 'persistent_disk_json',
-    geminiConfigured: isGeminiConfigured,
-    model: getActiveModel(),
-    app: 'FASAL DRISHTI API',
-    tagline: 'From Space to Soil',
-    environment: process.env.NODE_ENV || 'production',
-    timestamp: new Date().toISOString(),
-  });
+    const mongoConnected = Boolean(mongoose.connection && mongoose.connection.readyState === 1);
+    const isGeminiConfigured = Boolean(getApiKey());
+    const adminConfigured = Boolean(process.env.ADMIN_PHONE && process.env.ADMIN_PASSWORD);
+    res.status(200).json({
+      status: 'ok',
+      success: true,
+      mongoConnected,
+      databaseMode: mongoConnected ? 'mongodb' : 'persistent_disk_json',
+      adminConfigured,
+      geminiConfigured: isGeminiConfigured,
+      model: getActiveModel(),
+      app: 'FASAL DRISHTI API',
+      tagline: 'From Space to Soil',
+      environment: process.env.NODE_ENV || 'production',
+      timestamp: new Date().toISOString(),
+    });
 };
 
 app.get('/health', healthHandler);
@@ -240,6 +242,17 @@ async function startServer() {
       } catch (seedErr) {
         console.warn('[Startup] Initial seeding check warning:', seedErr.message);
       }
+    }
+
+    // Sync env-configured permanent administrator account if ADMIN_PHONE + ADMIN_PASSWORD are provided
+    try {
+      const { syncConfiguredAdminAccount } = require('./controllers/authController');
+      const adminSync = await syncConfiguredAdminAccount();
+      if (adminSync.configured) {
+        console.log(`[Startup] Configured Admin account verified (synced=${adminSync.synced}).`);
+      }
+    } catch (adminSyncErr) {
+      console.warn('[Startup] Configured admin sync warning:', adminSyncErr.message);
     }
   });
 
